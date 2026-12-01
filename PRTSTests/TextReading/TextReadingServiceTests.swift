@@ -17,14 +17,12 @@ struct TextReadingServiceTests {
         #expect(spoken == ["你面前的纸张上写着：\(text)"])
     }
 
-    @Test func remoteCopyStopsOnlyAtTheKnownModelMarker() throws {
+    @Test func remoteCopyPreservesAnUnmatchedClosingTag() throws {
         let (surface, copy) = try TextReadingBackend.parseRemoteAnswer(
-            "牌子\n温度<5℃。请冷藏。</think>\n牌子\n虚构的下一轮"
+            "牌子\n标签 </think> 后还有文字"
         )
         #expect(surface == .sign)
-        var answer = TextReadingAnswer(lead: "你面前的牌子上写着")
-        let spoken = answer.append(copy) + answer.finish()
-        #expect(spoken == ["你面前的牌子上写着：温度<5℃。", "请冷藏。"])
+        #expect(copy == "\n标签 </think> 后还有文字")
     }
 
     @Test(arguments: ["", " \n\t"])
@@ -47,48 +45,32 @@ struct TextReadingServiceTests {
         #expect(answer.append(copy) + answer.finish() == ["你面前的纸张上写着：药品名称"])
     }
 
-    @Test func reasoningEnvelopeCanReportNoText() throws {
-        let (_, copy) = try TextReadingBackend.parseRemoteAnswer("<think>没有文字。</think>\n无")
-        var answer = TextReadingAnswer(lead: "你面前的物体上写着")
-        #expect(answer.append(copy) + answer.finish() == [])
-        #expect(!answer.spokeText)
+    @Test(arguments: ["无", "无。"])
+    func reasoningEnvelopeCanReportNoText(marker: String) throws {
+        let response = "<think>思考</think>\n\(marker)"
+        let (surface, copy) = try TextReadingBackend.parseRemoteAnswer(response)
+        #expect(surface == .object)
+        #expect(copy.isEmpty)
     }
 
-    @Test(arguments: [
-        "<think>未结束", "<think>推理。</think>", "<think>推理。</think>\n分类不明\n正文",
-        "<think>推理。</think>\n纸张上的文字\n正文",
-    ])
-    func ambiguousReasoningEnvelopeFailsInsteadOfSpeaking(text: String) {
-        #expect(throws: PhotoChatError.self) {
-            try TextReadingBackend.parseRemoteAnswer(text)
-        }
+    @Test(arguments: ["直接正文", "纸张上的文字\n正文", "牌子</think>\n正文"])
+    func reasoningEnvelopeAcceptsUnclassifiedCopy(text: String) throws {
+        let response = "<think>思考</think>\n\(text)"
+        let (surface, copy) = try TextReadingBackend.parseRemoteAnswer(response)
+        #expect(surface == .object)
+        #expect(copy == text)
     }
 
-    @Test func ambiguousReasoningEnvelopeUsesTheExistingLocalFallback() async throws {
+    @Test(arguments: ["<think>未结束", "<think>推理。</think>\n "])
+    func incompleteReasoningEnvelopeUsesTheExistingLocalFallback(text: String) async throws {
         var readers: [TextReadingService.Reader] = []
         try await TextReadingService.custom.read(remoteAvailable: true) { reader in
             readers.append(reader)
             if reader == .remote {
-                _ = try TextReadingBackend.parseRemoteAnswer("<think>推理。</think>\n分类不明")
+                _ = try TextReadingBackend.parseRemoteAnswer(text)
             }
         }
         #expect(readers == [.remote, .onDevice])
-    }
-
-    @Test(arguments: [
-        "<think>字样</think>", "<think><think>字样</think></think>", "<think>一</think><think>二</think>",
-    ])
-    func literalPairedTagsDoNotHideALaterStrayMarker(literal: String) throws {
-        let (_, copy) = try TextReadingBackend.parseRemoteAnswer(
-            "纸张\n\(literal)与a<b</think>虚构的下一轮"
-        )
-        #expect(copy == "\n\(literal)与a<b")
-    }
-
-    @Test func strayMarkerOnClassificationLineCannotExposeTheNextTurn() throws {
-        let (surface, copy) = try TextReadingBackend.parseRemoteAnswer("牌子</think>\n虚构下一轮")
-        #expect(surface == .sign)
-        #expect(copy.isEmpty)
     }
 
     @Test func selectionsPreserveProviderAndVisionValues() {

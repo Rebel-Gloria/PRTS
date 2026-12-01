@@ -28,6 +28,7 @@ final class TextReadingSession: ObservableObject {
     private let cloudSetup: () -> (key: String, service: PhotoChatService)?
     private var voiceBusy = false
     private var modelDone = false
+    private var releasingCamera = false
     private var answer = TextReadingAnswer(lead: "")
     private var firstFrameAt: TimeInterval?
     private(set) var work: Task<Void, Never>?
@@ -36,16 +37,11 @@ final class TextReadingSession: ObservableObject {
     private var generation = UUID()
     private(set) var interactionID = UUID()
     private var feedbackEnabled = true
-    private var passMaySpeak = true
     private var recordingGeneration: UInt64 = 0
 
     func setFeedbackEnabled(_ enabled: Bool) {
         feedbackEnabled = enabled
-        guard !enabled else { return }
-        passMaySpeak = false
-        voice.stop()
-        voiceBusy = false
-        if modelDone { end() }
+        if !enabled && phase != .idle { terminate() }
     }
 
     // Default arguments are evaluated outside the main actor, so the app uses this initializer.
@@ -78,11 +74,10 @@ final class TextReadingSession: ObservableObject {
         intro: String,
         prepareCamera: @MainActor (@escaping @MainActor @Sendable () -> Void) -> Void = { $0() }
     ) {
-        guard phase == .idle else { return }
+        guard feedbackEnabled, phase == .idle else { return }
         let id = UUID()
         generation = id
         interactionID = id
-        passMaySpeak = feedbackEnabled
         recordingGeneration = DevInteractionRecording.currentGeneration
         DevInteractionRecording.event(
             "interaction_started",
@@ -176,9 +171,7 @@ final class TextReadingSession: ObservableObject {
 
     private func capture(_ id: UUID) {
         phase = .reading
-        if feedbackEnabled && passMaySpeak {
-            UINotificationFeedbackGenerator().notificationOccurred(.success)
-        }
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
         cancelWork()
         do {
             try say("ocr.capturing")
@@ -351,7 +344,6 @@ final class TextReadingSession: ObservableObject {
     private func say(_ key: String) throws { try speak(localized(key)) }
 
     private func speak(_ text: String) throws {
-        guard feedbackEnabled, passMaySpeak else { return }
         try DevInteractionRecording.withContext(generation: recordingGeneration) {
             try voice.speak(text)
         }
@@ -375,7 +367,8 @@ final class TextReadingSession: ObservableObject {
     }
 
     private func end() {
-        guard phase != .idle else { return }
+        guard phase != .idle, !releasingCamera else { return }
+        releasingCamera = true
         DevInteractionRecording.event(
             "interaction_ended",
             details: ["feature": "textReading", "interactionID": interactionID.uuidString],
@@ -389,6 +382,7 @@ final class TextReadingSession: ObservableObject {
         let id = generation
         camera.stop { [weak self] in
             guard let self, self.generation == id else { return }
+            self.releasingCamera = false
             self.phase = .idle
             self.finished()
         }

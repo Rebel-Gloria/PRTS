@@ -1,4 +1,4 @@
-"""Check home feedback gating without restarting active computation."""
+"""Check home feedback gating and feature cancellation on focus changes."""
 
 import itertools
 import json
@@ -43,16 +43,20 @@ class StabilityBoundaryTests(unittest.TestCase):
             code,
         )
 
-    def test_lifecycle_only_gates_feedback_and_preserves_work(self):
+    def test_focus_changes_cancel_interactions_and_preserve_guidance(self):
         source = (ROOT / "PRTS/Features/Home/ContentView.swift").read_text(encoding="utf-8")
         lifecycle = source.split(".onChange(of: scenePhase)", 1)[1].split(".onAppear", 1)[0]
         settings = source.split(".onChange(of: isShowingSettings)", 1)[1].split(
             ".onChange(of: lowVisionMode)", 1
         )[0]
-        for block in (lifecycle, settings):
+        guide = source.split(".onChange(of: isShowingUserGuide)", 1)[1].split(".onChange", 1)[0]
+        for block in (lifecycle, settings, guide):
             self.assertIn("updateFeatureFeedback()", block)
-            for operation in ("textReading.terminate()", "photo.cancel()", "liveCaption.stop()"):
-                self.assertNotIn(operation, block)
+            self.assertNotIn("liveCaption.stop()", block)
+            self.assertNotIn("engine.stop(", block)
+        gate = source.split("private func updateFeatureFeedback()", 1)[1].split("private ", 1)[0]
+        for feature in ("photo", "textReading", "liveCaption"):
+            self.assertIn(f"{feature}.setFeedbackEnabled(enabled)", gate)
         disappearance = source.split(".onDisappear", 1)[1].split(".onReceive", 1)[0]
         for feature in ("photo", "liveCaption", "textReading"):
             self.assertIn(f"{feature}.setFeedbackEnabled(false)", disappearance)
@@ -81,16 +85,31 @@ class StabilityBoundaryTests(unittest.TestCase):
             0
         ]
         self.assertIn("if !enabled { cancelPendingPhotoInput() }", gate)
-        self.assertIn("updateFeatureFeedback()", interruption)
-        for stop in ("textReading.terminate()", "photo.cancel()", "liveCaption.stop()"):
-            self.assertNotIn(stop, interruption)
-        # Foregrounding or explicitly starting guidance can recover without an end notification.
-        for start, end in (
-            (".onChange(of: scenePhase)", ".onAppear"),
-            ("private func startGuidance()", "private var operationMessage"),
+        began, ended = interruption.split("case .ended:", 1)
+        self.assertIn("audioInterrupted = true", began)
+        self.assertIn("speechManager.stopCurrentSpeech()", began)
+        for block in (began, ended):
+            self.assertLess(
+                block.index("invalidateAfterInterruption()"), block.index("updateFeatureFeedback()")
+            )
+        self.assertLess(
+            ended.index("invalidateAfterInterruption()"), ended.index("recoverInterruptedAudio()")
+        )
+        self.assertLess(
+            ended.index("recoverInterruptedAudio()"), ended.index("updateFeatureFeedback()")
+        )
+        for name in (
+            "startCameraFromButton",
+            "photoDown",
+            "setQuestionRecording",
+            "toggleTextReading",
         ):
-            action = source.split(start, 1)[1].split(end, 1)[0]
-            self.assertIn("recoverInterruptedAudio()", action)
+            action = source.split(f"private func {name}(", 1)[1].split("private func", 1)[0]
+            self.assertIn("retryInterruptedAudioForAction()", action)
+        reading = source.split("private func toggleTextReading()", 1)[1].split("private func", 1)[0]
+        self.assertLess(
+            reading.index("guard homeFeedbackEnabled"), reading.index("textReading.start(")
+        )
 
     def test_recognition_failure_translations(self):
         catalog = json.loads((ROOT / "PRTS/Localizable.xcstrings").read_text(encoding="utf-8"))

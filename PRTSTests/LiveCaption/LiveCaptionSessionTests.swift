@@ -278,6 +278,41 @@ struct LiveCaptionSessionTests {
         #expect(audio.spoken == ["liveCaption.on"])
     }
 
+    @Test(arguments: [false, true])
+    func revokingConsentStopsBeforeTheNextUpload(afterOpening: Bool) async {
+        let clock = CaptionTestClock()
+        var allowed = true
+        var configuration = services(clock: clock)
+        configuration.uploadAllowed = { allowed }
+        let session = LiveCaptionSession(
+            audio: CaptionTestAnswerAudio(),
+            services: configuration,
+            credential: { _ in "test-key" },
+            describeOpening: { _, _ in
+                #expect(afterOpening)
+                return "开场"
+            },
+            describeChange: { _, _, _ in
+                Issue.record("Revoked consent must prevent video uploads")
+                return "无"
+            },
+            sleep: clock.sleep
+        )
+        session.start(capture: moving(clock))
+        let work = session.work
+        if afterOpening {
+            await clock.waitForSleep(at: LiveCaptionPolicy.requestInterval)
+            var time = 0.0
+            await advance(clock, samples: 10, from: &time)
+        }
+        allowed = false
+        if afterOpening { clock.advance(to: LiveCaptionPolicy.requestInterval) }
+        await work?.value
+        #expect(!session.isRunning)
+        #expect(work?.isCancelled == true)
+        clock.finish()
+    }
+
     @Test func cloudConsentIsRequiredBeforeCapture() {
         let audio = CaptionTestAnswerAudio()
         var services = LiveCaptionServices()

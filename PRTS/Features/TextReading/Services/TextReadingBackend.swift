@@ -48,27 +48,18 @@ nonisolated enum TextReadingBackend {
         )
     }
 
-    /// A leading reasoning block is metadata only when followed by the expected answer envelope.
-    /// Ambiguous or incomplete envelopes fail into the existing reader fallback.
     static func parseRemoteAnswer(
         _ response: String
     ) throws -> (TextReadingAnswer.Surface, String) {
-        var text = response.trimmingCharacters(in: .whitespacesAndNewlines)
-        if text.hasPrefix("<think>") {
-            guard let end = text.range(of: "</think>") else {
+        var copy = response.trimmingCharacters(in: .whitespacesAndNewlines)
+        if copy.hasPrefix("<think>") {
+            guard let end = copy.range(of: "</think>") else {
                 throw PhotoChatError.malformedStream
             }
-            let remainder = String(text[end.upperBound...])
+            copy = String(copy[end.upperBound...])
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            let heading = String(remainder.prefix { !$0.isNewline })
-                .trimmingCharacters(in: .whitespaces)
-            guard
-                remainder == TextReadingPrompt.none
-                    || TextReadingAnswer.Surface(rawValue: heading) != nil
-            else { throw PhotoChatError.malformedStream }
-            text = remainder
+            guard !copy.isEmpty else { throw PhotoChatError.malformedStream }
         }
-        let copy = copyBeforeStrayMarker(text).trimmingCharacters(in: .whitespacesAndNewlines)
         if copy == TextReadingPrompt.none || copy == TextReadingPrompt.none + "。" {
             return (.object, "")
         }
@@ -78,24 +69,5 @@ nonisolated enum TextReadingBackend {
             return (.object, copy)
         }
         return (surface, String(copy.dropFirst(line.count)))
-    }
-
-    /// Paired tags within the copy are literal OCR text; only an unmatched closing marker stops it.
-    private static func copyBeforeStrayMarker(_ text: String) -> String {
-        var position = text.startIndex
-        var openings = 0
-        while let closing = text.range(of: "</think>", range: position..<text.endIndex) {
-            var cursor = position
-            while let opening = text.range(of: "<think>", range: cursor..<closing.lowerBound) {
-                openings += 1
-                cursor = opening.upperBound
-            }
-            guard openings > 0 else {
-                return String(text[..<closing.lowerBound])
-            }
-            openings -= 1
-            position = closing.upperBound
-        }
-        return text
     }
 }

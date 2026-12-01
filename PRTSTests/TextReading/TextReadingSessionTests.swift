@@ -225,7 +225,7 @@ struct TextReadingSessionTests {
     }
     #endif
 
-    @Test func mutedReaderCompletesWithoutCancellingOrReplayingSpeech() async {
+    @Test func losingFocusStopsTheCameraAndCancelsInference() async {
         let pending = ReadingPendingAnswer()
         let h = ReadingHarness { services in
             services.vision = { _ in await pending.read() }
@@ -235,8 +235,14 @@ struct TextReadingSessionTests {
         h.camera.deliver(0, image: h.image())
         await pending.waitForRequest()
         let work = h.session.work
+        let stops = h.camera.stops
         h.session.setFeedbackEnabled(false)
-        #expect(work?.isCancelled == false)
+        #expect(work?.isCancelled == true)
+        #expect(h.camera.stops == stops + 1)
+        #expect(h.session.phase == .idle)
+        #expect(h.ended == 1)
+        h.session.start(intro: "intro")
+        #expect(h.camera.starts == 1)
         h.session.setFeedbackEnabled(true)
         await pending.finish()
         await work?.value
@@ -399,6 +405,9 @@ struct TextReadingSessionTests {
         h.session.start(intro: "intro")
         h.camera.holdsStopCompletion = true
         h.session.terminate()
+        h.session.setFeedbackEnabled(false)
+        #expect(h.camera.stops == 1)
+        h.session.setFeedbackEnabled(true)
         #expect(h.session.phase == .ending)
         #expect(h.ended == 0)
         h.session.start(intro: "another pass")

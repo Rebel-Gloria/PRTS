@@ -231,6 +231,20 @@ struct AudioSessionCoordinatorTests {
         #expect(driver.deactivations == 1)
     }
 
+    @Test func interruptionInvalidatesCachedAndUndeliveredActivations() async throws {
+        var h = Handoff()
+        let owner = try h.session.activate(.speech)
+        let pending = await h.start(.speech)
+        h.session.invalidateAfterInterruption()
+        h.session.release(owner)
+        await #expect(throws: CancellationError.self) { try await pending() }
+        let next = try h.session.activate(.speech)
+        #expect(h.driver.modes == [.speech, .speech])
+        #expect(h.driver.deactivations == 0)
+        h.session.release(next)
+        #expect(h.driver.deactivations == 1)
+    }
+
     @Test func sameModeForTheCurrentOutputDoesNotReachTheSystemAgain() throws {
         let driver = Driver()
         let session = coordinator(driver)

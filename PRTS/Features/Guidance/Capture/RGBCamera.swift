@@ -107,9 +107,11 @@ nonisolated final class RGBCamera: NSObject, RGBCapturing,
                 completion(false)
                 return
             }
+            #if PRTS_DEV
             let alreadyRunning = session.isRunning
-            if !alreadyRunning { session.startRunning() }
-            let started = session.isRunning
+            #endif
+            let started = startSession()
+            if started { recovery.didStart() }
             lock.withLock { isRunning = started }
             #if PRTS_DEV
             if !alreadyRunning || !started {
@@ -143,6 +145,7 @@ nonisolated final class RGBCamera: NSObject, RGBCapturing,
     }
 
     private func configure() -> Bool {
+        configured = false
         guard
             let device = AVCaptureDevice.default(
                 .builtInWideAngleCamera,
@@ -153,6 +156,8 @@ nonisolated final class RGBCamera: NSObject, RGBCapturing,
         else { return false }
         session.beginConfiguration()
         defer { session.commitConfiguration() }
+        for input in session.inputs { session.removeInput(input) }
+        for output in session.outputs { session.removeOutput(output) }
         // Keep the camera's native image shape; recording handles compression separately.
         session.sessionPreset = .high
         guard session.canAddInput(input), session.canAddOutput(output) else { return false }
@@ -228,7 +233,7 @@ nonisolated final class RGBCamera: NSObject, RGBCapturing,
         let reset =
             domain == AVFoundationErrorDomain
             && code == AVError.Code.mediaServicesWereReset.rawValue
-        clearCachedFrame(running: reset && recovery.requested ? nil : false)
+        clearCachedFrame(running: false)
         ErrorLog.application.record(NSError(domain: domain, code: code), source: .camera)
         #if PRTS_DEV
         RecordingStore.shared.event(
@@ -244,7 +249,7 @@ nonisolated final class RGBCamera: NSObject, RGBCapturing,
 
     private func interruptionBegan(reason: Int?) {
         recovery.setInterrupted(true)
-        clearCachedFrame()
+        clearCachedFrame(running: false)
         #if PRTS_DEV
         RecordingStore.shared.event(
             "rgb_camera_interrupted",
@@ -263,11 +268,16 @@ nonisolated final class RGBCamera: NSObject, RGBCapturing,
         recoverIfNeeded()
     }
 
-    private func recoverIfNeeded() {
-        guard configured, recovery.takeRecoveryRequest() else { return }
-        // A reset is recoverable only while the user still wants this camera in the foreground.
+    private func startSession() -> Bool {
+        guard configured else { return false }
         if !session.isRunning { session.startRunning() }
-        let resumed = session.isRunning
+        return session.isRunning
+    }
+
+    private func recoverIfNeeded() {
+        guard let resumed = recovery.recover(start: startSession, reconfigure: configure) else {
+            return
+        }
         lock.withLock { isRunning = resumed }
         #if PRTS_DEV
         RecordingStore.shared.event(

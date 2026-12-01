@@ -36,6 +36,7 @@ struct ContentView: View {
     @State private var isShowingSettings = false
     @State private var audioInterrupted = false
     @State private var isShowingUserGuide = false
+    @AppStorage(PhotoUploadPermission.key) private var uploadAllowed = false
     @AppStorage(UserGuide.shownKey) private var userGuideShown = false
     @AppStorage(InteractionPreferences.lowVisionKey) private var lowVisionMode = false
     @AppStorage(InteractionPreferences.tapToStopKey) private var tapToStop = false
@@ -135,7 +136,7 @@ struct ContentView: View {
             }
             .onChange(of: camera.state) { _, newState in
                 guard !resettingRecording else { return }
-                if newState != .running && !isShowingSettings {
+                if newState != .running && (homeFeedbackEnabled || !camera.requestedRunning) {
                     liveCaption.stop()
                     photo.cancel()
                 }
@@ -210,6 +211,9 @@ struct ContentView: View {
                     SpeechManager.postQueuedAnnouncement(message)
                 }
             }
+            .onChange(of: uploadAllowed) { _, allowed in
+                if !allowed && liveCaption.isRunning { liveCaption.stop() }
+            }
             .onChange(of: isShowingSettings) { _, shown in
                 updateFeatureFeedback()
                 if shown { speechManager.stopCurrentSpeech() }
@@ -222,7 +226,7 @@ struct ContentView: View {
                 guard !resettingRecording else { return }
                 if phase == .active {
                     pointerCannotHold = Self.assistivePointerRunning
-                    recoverInterruptedAudio()
+                    if audioInterrupted { recoverInterruptedAudio() }
                 }
                 updateFeatureFeedback()
                 if phase != .active {
@@ -276,10 +280,17 @@ struct ContentView: View {
                 guard let raw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                     let interruption = AVAudioSession.InterruptionType(rawValue: raw)
                 else { return }
-                audioInterrupted = interruption == .began
-                updateFeatureFeedback()
-                if audioInterrupted {
+                switch interruption {
+                case .began:
+                    audioInterrupted = true
+                    AudioSessionCoordinator.shared.invalidateAfterInterruption()
+                    updateFeatureFeedback()
                     speechManager.stopCurrentSpeech()
+                case .ended:
+                    AudioSessionCoordinator.shared.invalidateAfterInterruption()
+                    recoverInterruptedAudio()
+                    updateFeatureFeedback()
+                @unknown default: break
                 }
             }
             .onDisappear {
@@ -564,6 +575,7 @@ struct ContentView: View {
     }
 
     private func startCameraFromButton() {
+        retryInterruptedAudioForAction()
         // During text reading the main button (and magic tap) leaves it instead.
         if textReading.phase != .idle {
             textReading.cancel()
@@ -576,24 +588,18 @@ struct ContentView: View {
         else { return }
 
         hapticManager.buttonTapped()
-        startGuidance()
+        feedback.reset()
+        camera.startCamera()
     }
 
     private func recoverInterruptedAudio() {
-        // An interruption may have no matching end notification. Retry only on a new
-        // foreground/start action, never on the guidance timer.
-        if audioInterrupted {
-            audioInterrupted = !AudioSessionCoordinator.shared.resumeAfterInterruption()
-        }
+        audioInterrupted = !AudioSessionCoordinator.shared.resumeAfterInterruption()
     }
 
-    private func startGuidance() {
-        if audioInterrupted {
-            recoverInterruptedAudio()
-            updateFeatureFeedback()
-        }
-        feedback.reset()
-        camera.startCamera()
+    private func retryInterruptedAudioForAction() {
+        guard audioInterrupted else { return }
+        recoverInterruptedAudio()
+        updateFeatureFeedback()
     }
 
     private var operationMessage: String? {
@@ -612,6 +618,7 @@ struct ContentView: View {
 
     /// Explicit accessibility actions must not be reinterpreted as a short tap or a triple press.
     private func setQuestionRecording(_ recording: Bool) -> Bool {
+        if recording { retryInterruptedAudioForAction() }
         guard homeFeedbackEnabled, camera.state == .running, !liveCaption.isRunning,
             recording ? !photo.busy : askingByTap && photo.busy
         else { return false }
@@ -622,6 +629,7 @@ struct ContentView: View {
     }
 
     private func photoDown() {
+        retryInterruptedAudioForAction()
         guard homeFeedbackEnabled else { return }
         liveCaption.down(perform: performPhotoAction)
     }
@@ -658,7 +666,8 @@ struct ContentView: View {
 
     /// Three-finger hold or the VoiceOver action: reading pauses guidance, which resumes after.
     private func toggleTextReading() {
-        guard homeActionsAvailable else { return }
+        retryInterruptedAudioForAction()
+        guard homeFeedbackEnabled else { return }
         if textReading.phase != .idle {
             textReading.cancel()
             return

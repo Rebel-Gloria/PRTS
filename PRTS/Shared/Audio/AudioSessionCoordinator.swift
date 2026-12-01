@@ -156,6 +156,14 @@ final class AudioSessionCoordinator {
         deactivate()
     }
 
+    func invalidateAfterInterruption() {
+        pendingDeactivation?.cancel()
+        pendingDeactivation = nil
+        activation = nil
+        current = nil
+        requested = nil
+    }
+
     func resumeAfterInterruption() -> Bool {
         // Recheck the system, not the cached result; do not steal another output's lease.
         let mode = activation?.mode ?? .speech

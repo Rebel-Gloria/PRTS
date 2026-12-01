@@ -218,6 +218,8 @@ final class CameraManager: ObservableObject {
                 try Task.checkCancellation()
                 model.requestingPermission = false
                 if lowVisionMode && allowed && sceneActive && isActive() {
+                    model.errorMessage = nil
+                    model.permissionMessage = nil
                     let started = await withCheckedContinuation { done in
                         rgbCamera.start { done.resume(returning: $0) }
                     }

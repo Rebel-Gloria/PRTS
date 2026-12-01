@@ -19,22 +19,12 @@ final class PhotoDescriptionCoordinator: ObservableObject {
     private let audio: any AnswerAudio
     private let services: PhotoDescriptionServices
     private var feedbackEnabled = true
-    private var interactionMaySpeak = true
-    private var awaitingPlayback = false
     private var capturingQuestion = false
     private var recordingGeneration: UInt64 = 0
 
-    /// Losing UI focus mutes the current interaction permanently, while inference continues.
-    /// Enabling feedback again applies to the next interaction, never a delayed old answer.
     func setFeedbackEnabled(_ enabled: Bool) {
         feedbackEnabled = enabled
-        guard !enabled, busy else { return }
-        interactionMaySpeak = false
-        if awaitingPlayback {
-            cancel()
-        } else {
-            audio.stop()
-        }
+        if !enabled && busy { cancel() }
     }
 
     convenience init() {
@@ -72,11 +62,9 @@ final class PhotoDescriptionCoordinator: ObservableObject {
         capture: @escaping (CGFloat) throws -> Task<Data, Error>,
         silence: () -> Void
     ) -> Bool {
-        guard !busy else { return false }
+        guard feedbackEnabled, !busy else { return false }
         silence()
         generation = UUID()
-        interactionMaySpeak = feedbackEnabled
-        awaitingPlayback = false
         recordingGeneration = DevInteractionRecording.currentGeneration
         DevInteractionRecording.event(
             "interaction_started",
@@ -134,7 +122,7 @@ final class PhotoDescriptionCoordinator: ObservableObject {
                 work = Task { [weak self] in
                     guard let self, self.generation == id else { return }
                     do {
-                        try await self.cue(.submit)
+                        try await self.audio.cue(.submit)
                         guard self.generation == id else { return }
                         self.submit(question: nil)
                     } catch {
@@ -150,12 +138,13 @@ final class PhotoDescriptionCoordinator: ObservableObject {
                 return
             }
             capturingQuestion = false
+            work?.cancel()
             let id = generation
             DevInteractionRecording.withContext(id: id, generation: recordingGeneration) {
                 work = Task { [weak self] in
                     guard let self, self.generation == id else { return }
                     do {
-                        try await self.cue(.submit)
+                        try await self.audio.cue(.submit)
                         guard self.generation == id else { return }
                         self.message = self.localized("photo.message.recognizing")
                         let text = try await self.recognizer.finish()
@@ -203,7 +192,6 @@ final class PhotoDescriptionCoordinator: ObservableObject {
         request = nil
         busy = false
         isAnnouncing = false
-        awaitingPlayback = false
         capturingQuestion = false
         message = ""
     }
@@ -249,13 +237,14 @@ final class PhotoDescriptionCoordinator: ObservableObject {
             work = Task { [weak self] in
                 guard let self, self.generation == id else { return }
                 do {
-                    try await self.cue(.record)
+                    try await self.audio.cue(.record)
                     guard self.generation == id else { return }
                     try await self.recognizer.start(onDeviceOnly: onDeviceOnly)
-                    guard self.generation == id else { return }
+                    guard !Task.isCancelled, self.generation == id else { return }
                     self.message = self.localized("photo.message.speakNow")
                 } catch {
-                    if self.generation == id { self.fail(error) }
+                    guard !Task.isCancelled, self.generation == id else { return }
+                    self.fail(error)
                 }
             }
         }
@@ -287,12 +276,7 @@ final class PhotoDescriptionCoordinator: ObservableObject {
                         ],
                         generation: recordingGeneration
                     )
-                    guard self.interactionMaySpeak, self.feedbackEnabled else {
-                        self.cancel()
-                        return
-                    }
                     self.message = self.localized("photo.message.speaking")
-                    self.awaitingPlayback = true
                     try self.speak(answer)
                 } catch {
                     guard let self, self.generation == id else { return }
@@ -309,7 +293,6 @@ final class PhotoDescriptionCoordinator: ObservableObject {
             id: generation.uuidString,
             generation: recordingGeneration
         )
-        let maySpeak = interactionMaySpeak && feedbackEnabled
         cancel()
         guard !(error is CancellationError) else { return }
         services.errors.record(error)
@@ -318,9 +301,8 @@ final class PhotoDescriptionCoordinator: ObservableObject {
         default: break
         }
         message = error.localizedDescription
-        if isAnnouncing && maySpeak {
+        if isAnnouncing {
             busy = true
-            awaitingPlayback = true
             do {
                 try speak(message)
             } catch {
@@ -329,18 +311,6 @@ final class PhotoDescriptionCoordinator: ObservableObject {
                 busy = false
                 isAnnouncing = false
             }
-        } else {
-            isAnnouncing = false
-        }
-    }
-
-    private func cue(_ cue: AnswerCue) async throws {
-        guard interactionMaySpeak, feedbackEnabled else { return }
-        do {
-            try await audio.cue(cue)
-        } catch {
-            // Muting an in-flight tone must not cancel the request that follows it.
-            if interactionMaySpeak && feedbackEnabled { throw error }
         }
     }
 

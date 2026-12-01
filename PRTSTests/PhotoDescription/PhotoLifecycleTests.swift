@@ -20,9 +20,11 @@ private final class PhotoTestRecognizer: PhotoRecognizing {
     var question = "门在哪里？"
     init(_ state: PhotoTestState) { self.state = state }
     private(set) var onDeviceOnly: Bool?
-    func start(onDeviceOnly: Bool) throws {
+    var afterStart: (() async throws -> Void)?
+    func start(onDeviceOnly: Bool) async throws {
         self.onDeviceOnly = onDeviceOnly
         state.events.append("record")
+        try await afterStart?()
     }
     func endCapture() -> Bool {
         guard onDeviceOnly != nil else { return false }
@@ -149,20 +151,6 @@ private final class PhotoFixture {
 
 @MainActor
 struct PhotoLifecycleTests {
-    @Test func audioInterruptionPreservesImageInference() async {
-        let f = PhotoFixture()
-        f.perform(.shortCapture)
-        await f.network.waitForRequests(1)
-        f.coordinator.cancelUnreleasedQuestion()
-        f.coordinator.setFeedbackEnabled(false)
-        #expect(f.state.events.filter { $0 == "stop-audio" }.count == 1)
-        #expect(f.coordinator.busy)
-        await f.network.reply(0, "门口。")
-        await f.coordinator.work?.value
-        #expect(!f.coordinator.busy)
-        #expect(f.audio.spoken.isEmpty)
-    }
-
     @Test func cancellingAnotherPressDoesNotDiscardASubmittedPhoto() async {
         let f = PhotoFixture()
         f.perform(.shortCapture)
@@ -174,18 +162,17 @@ struct PhotoLifecycleTests {
         #expect(f.audio.spoken == ["门口。"])
     }
 
-    @Test func audioInterruptionAfterReleaseFinishesQuestionSilently() async {
+    @Test func audioInterruptionAfterReleaseCancelsSubmission() async {
         let f = PhotoFixture()
         f.perform(.startRecording)
         await f.coordinator.work?.value
         f.perform(.stopRecording)
         #expect(f.state.events.last == "stop-mic")
-        f.coordinator.cancelUnreleasedQuestion()
+        let submission = f.coordinator.work
         f.coordinator.setFeedbackEnabled(false)
-        await f.network.waitForRequests(1)
-        #expect(await f.network.requests[0].question == "门在哪里？")
-        await f.network.reply(0, "左边。")
-        await f.coordinator.work?.value
+        await submission?.value
+        #expect(submission?.isCancelled == true)
+        #expect(await f.network.requests.isEmpty)
         #expect(f.audio.spoken.isEmpty)
         #expect(!f.coordinator.busy)
     }
@@ -213,14 +200,14 @@ struct PhotoLifecycleTests {
     }
     #endif
 
-    @Test func mutingKeepsInferenceButNeverReplaysItsAnswerAfterFocusReturns() async {
+    @Test func losingFocusCancelsInferenceAndDiscardsItsLateAnswer() async {
         let f = PhotoFixture()
         f.perform(.shortCapture)
         await f.network.waitForRequests(1)
         let pending = f.coordinator.work
         f.coordinator.setFeedbackEnabled(false)
-        #expect(f.coordinator.busy)
-        #expect(pending?.isCancelled == false)
+        #expect(!f.coordinator.busy)
+        #expect(pending?.isCancelled == true)
         f.coordinator.setFeedbackEnabled(true)
         await f.network.reply(0, "迟到的回答")
         await pending?.value
@@ -294,6 +281,34 @@ struct PhotoLifecycleTests {
         let requests = await f.network.requests
         #expect(requests[0].question == "门在哪里？")
         #expect(f.state.events.filter { $0 == "capture" }.count == 1)
+        await f.network.reply(0, "门在左侧。")
+        await f.coordinator.work?.value
+        #expect(f.audio.spoken == ["门在左侧。"])
+        f.coordinator.cancel()
+    }
+
+    @Test(arguments: [false, true])
+    func releaseIgnoresLateMicrophoneStartup(fails: Bool) async {
+        let f = PhotoFixture()
+        let started = AsyncStream<CheckedContinuation<Void, Never>>.makeStream()
+        f.recognizer.afterStart = {
+            await withCheckedContinuation { pause in
+                started.continuation.yield(pause)
+            }
+            if fails { throw PhotoChatError.incompleteStream }
+        }
+        f.coordinator.localized = { $0 }
+        f.perform(.startRecording)
+        let starting = f.coordinator.work
+        var starts = started.stream.makeAsyncIterator()
+        let paused = await starts.next()
+        f.perform(.stopRecording)
+        await f.network.waitForRequests(1)
+        paused?.resume()
+        await starting?.value
+        #expect(starting?.isCancelled == true)
+        #expect(f.coordinator.message == "photo.message.describing")
+        #expect(f.audio.spoken.isEmpty)
         await f.network.reply(0, "门在左侧。")
         await f.coordinator.work?.value
         #expect(f.audio.spoken == ["门在左侧。"])

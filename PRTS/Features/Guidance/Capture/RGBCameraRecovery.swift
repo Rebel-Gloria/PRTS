@@ -1,19 +1,17 @@
-/// Recovery is driven only by a media-service reset. Ordinary focus changes keep the session.
+/// Keep a deferred restart until the foreground camera runs again or the user stops it.
 nonisolated struct RGBCameraRecovery {
+    private enum Cause { case interruption, mediaReset }
     private(set) var requested = false
     private(set) var sceneActive = false
     private(set) var interrupted = false
-    private var resetPending = false
+    private var pending: Cause?
 
-    mutating func requestStart() {
-        requested = true
-        resetPending = false
-    }
+    mutating func requestStart() { requested = true }
 
     mutating func requestStop() {
         requested = false
         interrupted = false
-        resetPending = false
+        pending = nil
     }
 
     mutating func setSceneActive(_ active: Bool) { sceneActive = active }
@@ -21,14 +19,19 @@ nonisolated struct RGBCameraRecovery {
     mutating func setInterrupted(_ value: Bool) {
         guard requested else { return }
         interrupted = value
+        if pending == nil { pending = .interruption }
     }
 
-    mutating func mediaServicesReset() { resetPending = true }
+    mutating func mediaServicesReset() {
+        if requested { pending = .mediaReset }
+    }
 
-    /// Consuming the request before attempting recovery prevents retries on every UI poll.
-    mutating func takeRecoveryRequest() -> Bool {
-        guard requested, sceneActive, !interrupted, resetPending else { return false }
-        resetPending = false
-        return true
+    mutating func didStart() { pending = nil }
+
+    mutating func recover(start: () -> Bool, reconfigure: () -> Bool) -> Bool? {
+        guard requested, sceneActive, !interrupted, let pending else { return nil }
+        let running = start() || (pending == .mediaReset && reconfigure() && start())
+        if running { didStart() }
+        return running
     }
 }

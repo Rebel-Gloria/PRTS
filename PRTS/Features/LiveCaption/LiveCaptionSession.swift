@@ -251,6 +251,10 @@ final class LiveCaptionSession: ObservableObject {
         defer { sampler.cancel() }
         var images = stream.stream.makeAsyncIterator()
         guard let first = try await images.next() else { return }
+        guard services.uploadAllowed() else {
+            stop()
+            return
+        }
         recordSelection(first.prefix(1), phase: "opening")
         let openingFeedbackGeneration = feedbackGeneration
         do {
@@ -275,6 +279,10 @@ final class LiveCaptionSession: ObservableObject {
             nextRequest = max(nextRequest + LiveCaptionPolicy.requestInterval, services.now())
             try await wait(until: nextRequest)
             guard let frames = try await images.next() else { return }
+            guard services.uploadAllowed() else {
+                stop()
+                return
+            }
             let now = services.now()
             let fresh = frames.filter {
                 now - $0.sampledAt < LiveCaptionPolicy.window
@@ -303,6 +311,11 @@ final class LiveCaptionSession: ObservableObject {
         let generation = recordingGeneration
         recordSelection(frames, phase: "change")
         requests[id] = Task {
+            guard !Task.isCancelled else { return }
+            guard services.uploadAllowed() else {
+                stop()
+                return
+            }
             do {
                 let response = try await skippingOverlong {
                     try await describeChange(video, previous, key)
