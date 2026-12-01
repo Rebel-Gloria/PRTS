@@ -58,13 +58,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Recording stopped because storage is low."
+            "value": "Recording paused because storage is low."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "存储空间不足，录制已停止。"
+            "value": "存储空间不足，录制已暂停。"
           }
         }
       }
@@ -218,6 +218,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "分享所有录制数据"
+          }
+        }
+      }
+    },
+    "recording.settings.exporting": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preparing recordings…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在准备录制数据…"
           }
         }
       }

@@ -240,6 +240,31 @@ class DiagnosticReaderTests(unittest.TestCase):
         self.assertEqual(struct.unpack_from("<f", depth)[0], 1.25)
         self.assertEqual(confidence, bytes([2, 0]))
 
+    def test_raw_attachment_without_checksum(self):
+        raw = b"original media"
+        ref = self.binary(raw)
+        ref.update(codec="raw", compressedBytes=len(raw))
+        del ref["sha256"]
+        path = self.root / ref["file"]
+        path.write_bytes(struct.pack("<II", len(raw), len(raw)) + raw)
+        self.assertEqual(attachment(self.root, ref), raw)
+        ref["uncompressedBytes"] += 1
+        path.write_bytes(struct.pack("<II", len(raw), len(raw) + 1) + raw)
+        with self.assertRaisesRegex(ValueError, "raw attachment size"):
+            attachment(self.root, ref)
+
+    def test_recording_manifest_status_and_expected_rgb_video(self):
+        status = {"dropped": {"video": 2}}
+        (self.root / "manifest.json").write_text(
+            json.dumps({"format": "prts-recording", "schemaVersion": 3, "status": status})
+        )
+        for name in ("rgb-abc.mp4", "other.mp4"):
+            (self.root / name).touch()
+        summary = summarize(self.root)
+        self.assertEqual(summary["status"], status)
+        self.assertEqual(summary["unexpectedImageFiles"], ["other.mp4"])
+        self.assertEqual(summary["observedMedia"]["videoFiles"], ["other.mp4", "rgb-abc.mp4"])
+
     def test_checksum_detects_corruption(self):
         ref = self.binary(self.depth())
         ref["sha256"] = "wrong"

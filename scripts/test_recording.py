@@ -1,6 +1,8 @@
 import hashlib
 import json
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -108,7 +110,22 @@ class RecordingTests(unittest.TestCase):
             self.assertTrue(validate(root)["issues"])
             metadata["finalized"] = False
             (run / "manifest.json").write_text(json.dumps(metadata))
-            self.assertEqual(len(validate(root)["issues"]), 2)
+            report = validate(root)
+            self.assertEqual(len(report["issues"]), 1)
+            self.assertIn("checksum", report["issues"][0]["error"])
+            self.assertEqual(len(report["warnings"]), 1)
+            del reference["sha256"]
+            metadata["lastSequence"] = 5
+            metadata["recordCounts"] = {"video": 2}
+            (run / "manifest.json").write_text(json.dumps(metadata))
+            (run / "events.jsonl").write_text(json.dumps(event) + "\n")
+            self.assertEqual(validate(root)["issues"], [])
+            broken = root / "broken"
+            broken.mkdir()
+            (broken / "manifest.json").write_text("{")
+            report = validate(root)
+            self.assertEqual(len(report["issues"]), 1)
+            self.assertEqual(report["runs"], [{"run": "run", "records": 1, "videos": 0}])
 
     def test_validation_rejects_missing_stream_and_complete_line_deletion(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -166,7 +183,40 @@ class RecordingTests(unittest.TestCase):
                 if drops is not None:
                     manifest["segmentDropped"] = drops
                 (root / "manifest.json").write_text(json.dumps(manifest))
-                self.assertEqual(bool(validate(root)["issues"]), reports_loss)
+                report = validate(root)
+                self.assertEqual(report["issues"], [])
+                self.assertEqual(bool(report["warnings"]), reports_loss)
+                if reports_loss:
+                    self.assertEqual(report["warnings"][0]["counts"], {"video": 1})
+
+    def test_cli_warns_for_failures_but_exits_one_for_corruption(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            command = [
+                sys.executable,
+                str(Path(__file__).with_name("read_recording.py")),
+                temporary,
+            ]
+            for status, fields in [
+                ({"failed": {"events": 1}}, {}),
+                ({}, {"segmentFailed": {"events": 2}}),
+                ({"error": "flush failed"}, {}),
+            ]:
+                manifest = {
+                    "format": "prts-recording",
+                    "schemaVersion": 3,
+                    "status": status,
+                    **fields,
+                }
+                (root / "manifest.json").write_text(json.dumps(manifest))
+                result = subprocess.run(command, check=True, capture_output=True)
+                report = json.loads(result.stdout)
+                self.assertEqual(report["issues"], [])
+                self.assertEqual(len(report["warnings"]), 2)
+            (root / "manifest.json").write_text("[]")
+            result = subprocess.run(command, capture_output=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertTrue(json.loads(result.stdout)["issues"])
 
     def test_legacy_manifest_never_claims_complete_validation(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -182,7 +232,9 @@ class RecordingTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            self.assertTrue(validate(root)["issues"])
+            report = validate(root)
+            self.assertTrue(report["warnings"])
+            self.assertEqual(report["issues"], [])
 
     def test_native_builds_only(self):
         root = Path(__file__).resolve().parents[1]

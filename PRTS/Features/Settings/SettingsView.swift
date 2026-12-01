@@ -4,8 +4,8 @@ import SwiftUI
 
 struct SettingsView: View {
     @ObservedObject var model: ProbeViewModel
-    var resetRecordings: () -> Void
     #if PRTS_DEV
+    var resetRecordings: () -> Void
     @State private var confirmClearRecordings = false
     #endif
     @EnvironmentObject private var speech: SpeechManager
@@ -163,6 +163,9 @@ struct SettingsView: View {
                     Text(verbatim: error).font(.caption).foregroundStyle(.red)
                         .accessibilityIdentifier("recordingOperationError")
                 }
+                if model.exporting {
+                    ProgressView("recording.settings.exporting")
+                }
                 Button("recording.settings.export") { model.exportRecordings() }
                     .disabled(model.exporting || model.clearingRecordings)
                     .accessibilityIdentifier("exportRecordingsButton")
@@ -188,12 +191,13 @@ struct SettingsView: View {
             isPresented: Binding(
                 get: { model.exportURL != nil },
                 set: { shown in
-                    if !shown { model.exportURL = nil }
+                    if !shown, let url = model.exportURL { model.finishSharing(url) }
                 }
             )
         ) {
             if let url = model.exportURL {
-                RecordingShareSheet(url: url, onFinish: { model.exportURL = nil })
+                RecordingShareSheet(url: url, onFinish: { model.finishSharing(url) })
+                .onDisappear { model.finishSharing(url) }
             }
         }
         #endif

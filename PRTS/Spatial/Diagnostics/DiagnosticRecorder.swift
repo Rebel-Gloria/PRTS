@@ -118,7 +118,7 @@ final class DiagnosticRecorder: @unchecked Sendable {
             details: details,
             epoch: epoch,
             uptime: ProcessInfo.processInfo.systemUptime,
-            wallTime: ISO8601DateFormatter().string(from: Date())
+            wallTime: RecordingTimestamp.shared.string(from: Date())
         )
         journal.submit(.events) { .init(json: try DiagnosticJSON.encode(event)) }
         #endif

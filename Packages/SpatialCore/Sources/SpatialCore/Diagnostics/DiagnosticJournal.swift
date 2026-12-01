@@ -5,11 +5,14 @@ public enum DiagnosticStream: String, Codable, Sendable, CaseIterable {
 }
 
 public struct DiagnosticPacket: Sendable {
+    /// A compact, single-line UTF-8 JSON object ready for the recording envelope.
     public var json: Data
     public var binary: Data?
-    public init(json: Data, binary: Data? = nil) {
+    public var alreadyCompressed: Bool
+    public init(json: Data, binary: Data? = nil, alreadyCompressed: Bool = false) {
         self.json = json
         self.binary = binary
+        self.alreadyCompressed = alreadyCompressed
     }
 }
 

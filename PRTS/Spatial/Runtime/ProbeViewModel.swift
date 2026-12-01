@@ -60,11 +60,13 @@ final class ProbeViewModel: ObservableObject {
         )
     }
     func lifecycle(_ phase: ScenePhase) {
-        engine.diagnostics.event(
-            "scene_phase",
-            details: String(describing: phase),
-            epoch: engine.store.read().epoch
-        )
+        if phase != .background {
+            engine.diagnostics.event(
+                "scene_phase",
+                details: String(describing: phase),
+                epoch: engine.store.read().epoch
+            )
+        }
         if phase != .active {
             let snapshot = engine.store.read()
             lastMutedHapticObservation = max(
@@ -96,7 +98,7 @@ final class ProbeViewModel: ObservableObject {
         }
     }
     func exportRecordings() {
-        guard !exporting, !clearingRecordings else { return }
+        guard !exporting, exportURL == nil, !clearingRecordings else { return }
         errorMessage = nil
         exporting = true
         #if PRTS_DEV
@@ -105,7 +107,12 @@ final class ProbeViewModel: ObservableObject {
                 Task { @MainActor [weak self] in
                     self?.exporting = false
                     switch result {
-                    case .success(let url): self?.exportURL = url
+                    case .success(let url):
+                        if let self {
+                            self.exportURL = url
+                        } else {
+                            try? FileManager.default.removeItem(at: url)
+                        }
                     case .failure(let error): self?.errorMessage = error.localizedDescription
                     }
                 }
@@ -115,6 +122,18 @@ final class ProbeViewModel: ObservableObject {
         exporting = false
         #endif
     }
+    #if PRTS_DEV
+    func finishSharing(_ url: URL) {
+        guard url == exportURL else { return }
+        do {
+            try FileManager.default.removeItem(at: url)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+        exportURL = nil
+    }
+    #endif
+
     var capabilities: DeviceCapabilities { engine.capabilities }
     func poll() {
         #if PRTS_DEV

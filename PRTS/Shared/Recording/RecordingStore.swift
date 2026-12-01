@@ -1,9 +1,16 @@
-import CryptoKit
 import Foundation
 import SpatialCore
 
 #if PRTS_DEV
 import AVFoundation
+
+nonisolated final class RecordingTimestamp: @unchecked Sendable {
+    static let shared = RecordingTimestamp()
+    private let formatter = ISO8601DateFormatter()
+    private let lock = NSLock()
+
+    func string(from date: Date) -> String { lock.withLock { formatter.string(from: date) } }
+}
 #endif
 
 /// One recording owner for spatial inputs, interactions and media. Release never opens this store.
@@ -18,6 +25,10 @@ nonisolated final class RecordingStore: @unchecked Sendable {
     }
     let isEnabled: Bool
     let root: URL
+    private let lock = NSLock()
+    private var state = DiagnosticStatus()
+    private var generation: UInt64 = 0
+    #if PRTS_DEV
     // A busy recording queue must release each packet's temporary Foundation objects.
     private let queue = DispatchQueue(
         label: "prts.recording.disk",
@@ -25,9 +36,7 @@ nonisolated final class RecordingStore: @unchecked Sendable {
         autoreleaseFrequency: .workItem
     )
     private let exportQueue = DispatchQueue(label: "prts.recording.export", qos: .utility)
-    private let lock = NSLock()
-    private var state = DiagnosticStatus()
-    private var generation: UInt64 = 0
+    private var capacityRetryAt: Double = 0
     private var clearing = false
     private var maintenance = false
     private var videoPending = 0
@@ -36,6 +45,7 @@ nonisolated final class RecordingStore: @unchecked Sendable {
     private var handles: [String: FileHandle] = [:]
     private var sequence: UInt64 = 0
     private var droppedAtLastSeal: [String: Int] = [:]
+    private var failedAtLastSeal: [String: Int] = [:]
     private var streamCounts: [String: Int] = [:]
     private var segment = 0
     private var segmentBytes = 0
@@ -43,11 +53,15 @@ nonisolated final class RecordingStore: @unchecked Sendable {
     private let launchID = UUID().uuidString
     private var lastCheckpoint: Double = 0
     private var lastCapacityCheck: Double = 0
-    #if PRTS_DEV
     private var video: RecordingVideoWriter?
     private var videoSource: String?
-    private let finalizations = DispatchGroup()
-    private var videoFailures: [URL: String] = [:]
+    // Accessed only on the disk queue, including writer completion callbacks.
+    private final class VideoFinalizations: @unchecked Sendable {
+        let group = DispatchGroup()
+        var lateFailures = 0
+        var lastError: String?
+    }
+    private var finalizations = VideoFinalizations()
     #endif
 
     init(root: URL? = nil, enabled: Bool = RecordingStore.compiledIn) {
@@ -62,11 +76,13 @@ nonisolated final class RecordingStore: @unchecked Sendable {
     func status() -> DiagnosticStatus { lock.withLock { state } }
     var admissionGeneration: UInt64 { lock.withLock { generation } }
 
+    #if PRTS_DEV
     private func admit(_ kind: String, bytes: Int, videoFrame: Bool = false) -> UInt64? {
         guard isEnabled else { return nil }
         return lock.withLock {
             state.attempted[kind, default: 0] += 1
-            guard !clearing, state.error == nil, state.pending < 128,
+            guard !clearing, ProcessInfo.processInfo.systemUptime >= capacityRetryAt,
+                state.pending < 128,
                 state.pendingBytes + bytes <= 64 * 1024 * 1024,
                 !videoFrame || videoPending < 3
             else {
@@ -88,8 +104,15 @@ nonisolated final class RecordingStore: @unchecked Sendable {
         }
     }
 
-    private func valid(_ token: UInt64) -> Bool {
-        lock.withLock { token == generation && !clearing && state.error == nil }
+    private func valid(_ token: UInt64, kind: String) -> Bool {
+        lock.withLock {
+            guard token == generation, !clearing else { return false }
+            if ProcessInfo.processInfo.systemUptime < capacityRetryAt {
+                state.dropped[kind, default: 0] += 1
+                return false
+            }
+            return true
+        }
     }
 
     private func fail(_ error: Error, kind: String) {
@@ -101,7 +124,12 @@ nonisolated final class RecordingStore: @unchecked Sendable {
         try? checkpoint()
     }
 
-    func event(_ name: String, details: [String: String] = [:], generation: UInt64? = nil) {
+    private static func eventPacket(
+        _ name: String,
+        details: [String: String],
+        uptime: Double,
+        date: Date
+    ) throws -> DiagnosticPacket {
         nonisolated struct Event: Encodable, Sendable {
             let name: String
             let details: [String: String]
@@ -111,15 +139,25 @@ nonisolated final class RecordingStore: @unchecked Sendable {
         let value = Event(
             name: name,
             details: details,
-            uptime: ProcessInfo.processInfo.systemUptime,
-            wallTime: ISO8601DateFormatter().string(from: Date())
+            uptime: uptime,
+            wallTime: RecordingTimestamp.shared.string(from: date)
         )
+        return .init(json: try DiagnosticJSON.encode(value))
+    }
+
+    #endif
+
+    func event(_ name: String, details: [String: String] = [:], generation: UInt64? = nil) {
+        #if PRTS_DEV
+        let now = Date()
+        let uptime = ProcessInfo.processInfo.systemUptime
         let cost = details.reduce(name.utf8.count + 4096) {
             $0 + $1.key.utf8.count + $1.value.utf8.count
         }
         submit(.events, estimatedBytes: cost, generation: generation) {
-            .init(json: try DiagnosticJSON.encode(value))
+            try Self.eventPacket(name, details: details, uptime: uptime, date: now)
         }
+        #endif
     }
 
     func noteGap(_ kind: String, generation expected: UInt64? = nil) {
@@ -136,13 +174,16 @@ nonisolated final class RecordingStore: @unchecked Sendable {
         generation expectedGeneration: UInt64? = nil,
         make: @escaping @Sendable () throws -> DiagnosticPacket
     ) {
+        #if PRTS_DEV
         let cost = max(estimatedBytes, 4096)
         guard let token = admit(stream.rawValue, bytes: cost) else { return }
         let received = ProcessInfo.processInfo.systemUptime
         let wallTime = Date().timeIntervalSince1970
         queue.async { [self] in
             defer { complete(cost) }
-            guard valid(token), expectedGeneration == nil || expectedGeneration == token else {
+            guard expectedGeneration == nil || expectedGeneration == token,
+                valid(token, kind: stream.rawValue)
+            else {
                 return
             }
             do {
@@ -155,9 +196,10 @@ nonisolated final class RecordingStore: @unchecked Sendable {
                 )
             } catch { fail(error, kind: stream.rawValue) }
         }
+        #endif
     }
 
-    /// Non-video originals and exact model payloads are losslessly compressed, never resized.
+    /// Non-video originals and exact model payloads retain their original bytes.
     func attachment(
         data: Data,
         kind: String,
@@ -165,13 +207,24 @@ nonisolated final class RecordingStore: @unchecked Sendable {
         metadata: [String: String] = [:],
         generation expectedGeneration: UInt64? = nil
     ) {
+        #if PRTS_DEV
         nonisolated struct Header: Encodable, Sendable {
             let kind: String, fileExtension: String, metadata: [String: String]
         }
         let header = Header(kind: kind, fileExtension: fileExtension, metadata: metadata)
         submit(.events, estimatedBytes: data.count + 4096, generation: expectedGeneration) {
-            .init(json: try DiagnosticJSON.encode(header), binary: data)
+            let compressed: Bool
+            switch fileExtension.lowercased() {
+            case "jpg", "jpeg", "png", "heic", "mp4", "mov", "m4a", "aac": compressed = true
+            default: compressed = false
+            }
+            return .init(
+                json: try DiagnosticJSON.encode(header),
+                binary: data,
+                alreadyCompressed: compressed
+            )
         }
+        #endif
     }
 
     #if PRTS_DEV
@@ -192,7 +245,7 @@ nonisolated final class RecordingStore: @unchecked Sendable {
         let image = Image(pixelBuffer)
         queue.async { [self] in
             defer { complete(cost, videoFrame: true) }
-            guard valid(token) else { return }
+            guard valid(token, kind: "video") else { return }
             do {
                 try prepare()
                 if let video,
@@ -228,20 +281,30 @@ nonisolated final class RecordingStore: @unchecked Sendable {
                     received: ProcessInfo.processInfo.systemUptime,
                     wallTime: Date().timeIntervalSince1970
                 )
-            } catch { fail(error, kind: "video") }
+            } catch {
+                if let video { finishVideo(video) }
+                video = nil
+                fail(error, kind: "video")
+            }
         }
     }
 
     private func finishVideo(_ writer: RecordingVideoWriter) {
-        let destination = directory
-        finalizations.enter()
+        let segment = finalizations
+        segment.group.enter()
         writer.finish { [self] error in
             queue.async { [self] in
-                if let error {
-                    if let destination { videoFailures[destination] = error }
+                defer { segment.group.leave() }
+                guard let error else { return }
+                if segment === finalizations {
                     fail(RecordingError.video(error), kind: "video_finalize")
+                } else {
+                    // The sealed snapshot predates this callback. Charge only its segment.
+                    segment.lateFailures += 1
+                    segment.lastError = error
+                    failedAtLastSeal["video_finalize", default: 0] += 1
+                    lock.withLock { state.failed["video_finalize", default: 0] += 1 }
                 }
-                finalizations.leave()
             }
         }
     }
@@ -255,13 +318,15 @@ nonisolated final class RecordingStore: @unchecked Sendable {
         }
         event("video_source_stopped", details: ["source": source])
     }
-    #endif
 
     private func prepare() throws {
         let files = FileManager.default
         if directory == nil {
             let id =
-                ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
+                RecordingTimestamp.shared.string(from: Date()).replacingOccurrences(
+                    of: ":",
+                    with: "-"
+                )
                 + "-" + UUID().uuidString
             let next = root.appendingPathComponent(id, isDirectory: true)
             try files.createDirectory(at: next, withIntermediateDirectories: true)
@@ -280,13 +345,18 @@ nonisolated final class RecordingStore: @unchecked Sendable {
         }
         let now = ProcessInfo.processInfo.systemUptime
         if now - lastCapacityCheck >= 1 {
-            lastCapacityCheck = now
             let capacity = try root.resourceValues(forKeys: [
                 .volumeAvailableCapacityForImportantUsageKey
             ])
             .volumeAvailableCapacityForImportantUsage
+            lastCapacityCheck = now
             if let capacity, capacity < 256 * 1024 * 1024 {
+                lock.withLock { capacityRetryAt = now + 1 }
                 throw RecordingError.insufficientSpace
+            }
+            lock.withLock {
+                if capacityRetryAt > 0 { state.error = nil }
+                capacityRetryAt = 0
             }
         }
     }
@@ -295,10 +365,13 @@ nonisolated final class RecordingStore: @unchecked Sendable {
         if let handle = handles[name] { return handle }
         guard let directory else { throw RecordingError.noData }
         let url = directory.appendingPathComponent(name)
-        guard FileManager.default.createFile(atPath: url.path, contents: nil) else {
+        if !FileManager.default.fileExists(atPath: url.path),
+            !FileManager.default.createFile(atPath: url.path, contents: nil)
+        {
             throw RecordingError.writeFailed
         }
         let handle = try FileHandle(forWritingTo: url)
+        try handle.seekToEnd()
         handles[name] = handle
         return handle
     }
@@ -309,15 +382,18 @@ nonisolated final class RecordingStore: @unchecked Sendable {
         received: Double,
         wallTime: Double
     ) throws {
-        var object: [String: Any] = ["payload": try JSONSerialization.jsonObject(with: packet.json)]
-        sequence &+= 1
-        object["sequence"] = sequence
-        object["recordedUptime"] = received
-        object["writtenUptime"] = ProcessInfo.processInfo.systemUptime
-        object["recordedWallTime"] = wallTime
+        let next = sequence + 1
+        let written = ProcessInfo.processInfo.systemUptime
+        var line = Data("{\"sequence\":\(next),\"recordedUptime\":\(received),".utf8)
+        line.reserveCapacity(packet.json.count + (packet.binary == nil ? 160 : 320))
+        line.append(
+            contentsOf: "\"writtenUptime\":\(written),\"recordedWallTime\":\(wallTime),".utf8
+        )
         if let binary = packet.binary {
-            let compressed = try (binary as NSData).compressed(using: .zlib) as Data
-            if segmentBytes > 0, segmentBytes + compressed.count + 8 > 32 * 1024 * 1024 {
+            let stored =
+                packet.alreadyCompressed
+                ? binary : try (binary as NSData).compressed(using: .zlib) as Data
+            if segmentBytes > 0, segmentBytes + stored.count + 8 > 32 * 1024 * 1024 {
                 let previous = handles.removeValue(forKey: String(format: "data-%05d.bin", segment))
                 try previous?.synchronize()
                 try previous?.close()
@@ -327,23 +403,36 @@ nonisolated final class RecordingStore: @unchecked Sendable {
             let name = String(format: "data-%05d.bin", segment)
             let output = try handle(name)
             let offset = try output.offset()
-            var compressedLength = UInt32(compressed.count).littleEndian
+            var compressedLength = UInt32(stored.count).littleEndian
             var rawLength = UInt32(binary.count).littleEndian
             var header = withUnsafeBytes(of: &compressedLength) { Data($0) }
             withUnsafeBytes(of: &rawLength) { header.append(contentsOf: $0) }
             try output.write(contentsOf: header)
-            try output.write(contentsOf: compressed)
-            segmentBytes += header.count + compressed.count
-            object["attachment"] = [
-                "file": name, "offset": offset, "codec": "deflate-raw",
-                "compressedBytes": compressed.count, "uncompressedBytes": binary.count,
-                "sha256": SHA256.hash(data: binary).map { String(format: "%02x", $0) }.joined(),
-            ]
-            lock.withLock { state.bytesWritten += header.count + compressed.count }
+            try output.write(contentsOf: stored)
+            segmentBytes += header.count + stored.count
+            let codec = packet.alreadyCompressed ? "raw" : "deflate-raw"
+            line.append(
+                contentsOf: "\"attachment\":{\"file\":\"\(name)\",\"offset\":\(offset),".utf8
+            )
+            line.append(
+                contentsOf: "\"codec\":\"\(codec)\",\"compressedBytes\":\(stored.count),".utf8
+            )
+            line.append(contentsOf: "\"uncompressedBytes\":\(binary.count)},".utf8)
+            lock.withLock { state.bytesWritten += header.count + stored.count }
         }
-        var line = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
-        line.append(10)
-        try handle(stream + ".jsonl").write(contentsOf: line)
+        line.append(contentsOf: "\"payload\":".utf8)
+        line.append(packet.json)
+        line.append(contentsOf: "}\n".utf8)
+        let streamHandle = try handle(stream + ".jsonl")
+        let lineStart = try streamHandle.offset()
+        do {
+            try streamHandle.write(contentsOf: line)
+        } catch {
+            // A partial line must not consume a sequence number or prefix the next record.
+            try? streamHandle.truncate(atOffset: lineStart)
+            throw error
+        }
+        sequence = next
         lock.withLock {
             state.bytesWritten += line.count
             state.written[stream, default: 0] += 1
@@ -352,13 +441,13 @@ nonisolated final class RecordingStore: @unchecked Sendable {
         if ProcessInfo.processInfo.systemUptime - lastCheckpoint >= 2 { try checkpoint() }
     }
 
-    private func segmentDrops(_ status: DiagnosticStatus) -> [String: Int] {
-        var drops: [String: Int] = [:]
-        for (kind, total) in status.dropped {
-            let count = total - droppedAtLastSeal[kind, default: 0]
-            if count > 0 { drops[kind] = count }
+    private func delta(_ totals: [String: Int], since baseline: [String: Int]) -> [String: Int] {
+        var changes: [String: Int] = [:]
+        for (kind, total) in totals {
+            let count = total - baseline[kind, default: 0]
+            if count > 0 { changes[kind] = count }
         }
-        return drops
+        return changes
     }
 
     private func checkpoint(
@@ -367,14 +456,16 @@ nonisolated final class RecordingStore: @unchecked Sendable {
         startTime: Date? = nil,
         segmentStatus: DiagnosticStatus? = nil,
         dropped: [String: Int]? = nil,
+        failed: [String: Int]? = nil,
         recordCounts: [String: Int]? = nil,
         lastSequence: UInt64? = nil
     ) throws {
         guard let destination = target ?? directory else { return }
         let status = segmentStatus ?? status()
-        let segmentDropped = dropped ?? segmentDrops(status)
+        let segmentDropped = dropped ?? delta(status.dropped, since: droppedAtLastSeal)
+        let segmentFailed = failed ?? delta(status.failed, since: failedAtLastSeal)
         let manifest: [String: Any] = [
-            "segmentDropped": segmentDropped,
+            "segmentDropped": segmentDropped, "segmentFailed": segmentFailed,
             "schemaVersion": 3, "format": "prts-recording", "launchID": launchID,
             "recordCounts": recordCounts ?? streamCounts,
             "lastSequence": lastSequence ?? sequence,
@@ -382,7 +473,7 @@ nonisolated final class RecordingStore: @unchecked Sendable {
             "updatedAt": Date().timeIntervalSince1970,
             "endedAt": endTime.map { $0.timeIntervalSince1970 as Any } ?? NSNull(),
             "finalized": endTime != nil,
-            "complete": endTime != nil && status.error == nil && segmentDropped.isEmpty,
+            "complete": endTime != nil && segmentFailed.isEmpty && segmentDropped.isEmpty,
             "status": try JSONSerialization.jsonObject(with: DiagnosticJSON.encode(status)),
             "video": [
                 "codec": "h264", "targetBitsPerSecond": 1_000_000,
@@ -406,7 +497,10 @@ nonisolated final class RecordingStore: @unchecked Sendable {
         if target == nil { lastCheckpoint = ProcessInfo.processInfo.systemUptime }
     }
 
+    #endif
+
     func noteLifecycle(_ name: String) {
+        guard isEnabled else { return }
         lock.withLock { state.lastLifecycle = name }
         event("lifecycle", details: ["phase": name])
     }
@@ -414,18 +508,33 @@ nonisolated final class RecordingStore: @unchecked Sendable {
     func requestCheckpoint() { flush() }
 
     func flush(lifecycle: String? = nil, completion: @escaping @Sendable () -> Void = {}) {
-        if let lifecycle { noteLifecycle(lifecycle) }
-        guard isEnabled else {
-            completion()
+        #if PRTS_DEV
+        if isEnabled {
+            if let lifecycle { noteLifecycle(lifecycle) }
+            queue.async { [self] in
+                flushHandles()
+                completion()
+            }
             return
         }
-        queue.async { [self] in
-            do {
-                for handle in handles.values { try handle.synchronize() }
-                try checkpoint()
-            } catch { fail(error, kind: "flush") }
-            completion()
+        #endif
+        completion()
+    }
+
+    func flushSynchronously(lifecycle: String) {
+        #if PRTS_DEV
+        guard isEnabled else { return }
+        noteLifecycle(lifecycle)
+        queue.sync { flushHandles() }
+        #endif
+    }
+
+    #if PRTS_DEV
+    private func flushHandles() {
+        for handle in handles.values {
+            do { try handle.synchronize() } catch { fail(error, kind: "flush") }
         }
+        do { try checkpoint() } catch { fail(error, kind: "flush") }
     }
 
     /// Closes a segment without changing camera intent. Subsequent inputs open a new segment.
@@ -433,65 +542,80 @@ nonisolated final class RecordingStore: @unchecked Sendable {
         let previous = directory
         let previousOpenedAt = openedAt
         let endedAt = Date()
-        do {
-            for handle in handles.values {
-                try handle.synchronize()
-                try handle.close()
-            }
-        } catch { fail(error, kind: "close") }
+        for handle in handles.values {
+            do { try handle.synchronize() } catch { fail(error, kind: "flush") }
+            do { try handle.close() } catch { fail(error, kind: "close") }
+        }
         handles.removeAll()
-        let sealedStatus = status()
-        let sealedDrops = segmentDrops(sealedStatus)
-        if previous != nil { droppedAtLastSeal = sealedStatus.dropped }
+        let sealedStatus = lock.withLock {
+            let snapshot = state
+            state.error = nil
+            return snapshot
+        }
+        let sealedDrops = delta(sealedStatus.dropped, since: droppedAtLastSeal)
+        let sealedFailures = delta(sealedStatus.failed, since: failedAtLastSeal)
+        if previous != nil {
+            droppedAtLastSeal = sealedStatus.dropped
+            failedAtLastSeal = sealedStatus.failed
+        }
         let sealedCounts = streamCounts
         let sealedSequence = sequence
-        #if PRTS_DEV
-        let previousVideo = video
+        if let video { finishVideo(video) }
         video = nil
-        if let previousVideo { finishVideo(previousVideo) }
-        #endif
         directory = nil
-        let finished: @Sendable (String?) -> Void = { [self] failure in
-            queue.async { [self] in
-                if let failure { fail(RecordingError.video(failure), kind: "video_finalize") }
-                do {
-                    if let previous {
-                        var segmentStatus = sealedStatus
-                        segmentStatus.runID = previous.lastPathComponent
-                        #if PRTS_DEV
-                        if let videoFailure = videoFailures.removeValue(forKey: previous) {
-                            segmentStatus.error = videoFailure
-                            segmentStatus.failed["video_finalize", default: 0] += 1
-                        }
-                        #endif
-                        try checkpoint(
-                            at: previous,
-                            endTime: endedAt,
-                            startTime: previousOpenedAt,
-                            segmentStatus: segmentStatus,
-                            dropped: sealedDrops,
-                            recordCounts: sealedCounts,
-                            lastSequence: sealedSequence
-                        )
-                    }
-                } catch { fail(error, kind: "seal") }
+        let sealed = finalizations
+        let next = VideoFinalizations()
+        finalizations = next
+        // An export includes older sealed directories. Finish their manifests in seal order.
+        next.group.enter()
+        sealed.group.notify(queue: queue) { [self] in
+            defer {
+                next.group.leave()
                 completion()
             }
+            guard let previous else { return }
+            var segmentStatus = sealedStatus
+            var failed = sealedFailures
+            if let error = sealed.lastError {
+                failed["video_finalize", default: 0] += sealed.lateFailures
+                segmentStatus.failed["video_finalize", default: 0] += sealed.lateFailures
+                segmentStatus.error = error
+            }
+            func finalize() throws {
+                try checkpoint(
+                    at: previous,
+                    endTime: endedAt,
+                    startTime: previousOpenedAt,
+                    segmentStatus: segmentStatus,
+                    dropped: sealedDrops,
+                    failed: failed,
+                    recordCounts: sealedCounts,
+                    lastSequence: sealedSequence
+                )
+            }
+            do {
+                try finalize()
+            } catch {
+                failedAtLastSeal["seal", default: 0] += 1
+                lock.withLock { state.failed["seal", default: 0] += 1 }
+                failed["seal", default: 0] += 1
+                segmentStatus.failed["seal", default: 0] += 1
+                segmentStatus.error = error.localizedDescription
+                try? finalize()
+            }
         }
-        #if PRTS_DEV
-        finalizations.notify(queue: queue) { finished(nil) }
-        #else
-        finished(nil)
-        #endif
     }
+    #endif
 
     func suspend(completion: @escaping @Sendable () -> Void = {}) {
         guard isEnabled else {
             completion()
             return
         }
+        #if PRTS_DEV
         event("recording_segment_stopped", details: ["reason": "system_background"])
         queue.async { [self] in seal(completion: completion) }
+        #endif
     }
 
     func export(completion: @escaping @Sendable (Result<URL, Error>) -> Void) {
@@ -510,14 +634,39 @@ nonisolated final class RecordingStore: @unchecked Sendable {
             completion(.failure(RecordingError.busy))
             return
         }
-        event("export_requested")
         queue.async { [self] in
             // Enumerate before rotating so new data cannot enter the immutable export set.
-            let included =
-                (try? FileManager.default.contentsOfDirectory(
+            let included: [URL]
+            do {
+                included = try FileManager.default.contentsOfDirectory(
                     at: root,
                     includingPropertiesForKeys: [.isDirectoryKey]
-                )) ?? []
+                ).filter { try $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true }
+            } catch CocoaError.fileReadNoSuchFile {
+                included = []
+            } catch {
+                lock.withLock { maintenance = false }
+                completion(.failure(error))
+                return
+            }
+            if directory != nil, !included.isEmpty, valid(admissionGeneration, kind: "events") {
+                let uptime = ProcessInfo.processInfo.systemUptime
+                let date = Date()
+                do {
+                    try prepare()
+                    try write(
+                        Self.eventPacket(
+                            "export_requested",
+                            details: [:],
+                            uptime: uptime,
+                            date: date
+                        ),
+                        stream: "events",
+                        received: uptime,
+                        wallTime: date.timeIntervalSince1970
+                    )
+                } catch { fail(error, kind: "events") }
+            }
             seal { [self] in
                 exportQueue.async { [self] in
                     defer { lock.withLock { maintenance = false } }
@@ -543,6 +692,7 @@ nonisolated final class RecordingStore: @unchecked Sendable {
             completion(.failure(RecordingError.disabled))
             return
         }
+        #if PRTS_DEV
         guard
             lock.withLock({
                 if maintenance { return false }
@@ -568,6 +718,8 @@ nonisolated final class RecordingStore: @unchecked Sendable {
                             }
                         try Self.removeRecordingDirectories(targets)
                         droppedAtLastSeal = [:]
+                        failedAtLastSeal = [:]
+                        lastCapacityCheck = 0
                         lock.withLock {
                             let pending = state.pending
                             let pendingBytes = state.pendingBytes
@@ -575,6 +727,7 @@ nonisolated final class RecordingStore: @unchecked Sendable {
                             state.pending = pending
                             state.pendingBytes = pendingBytes
                             clearing = false
+                            capacityRetryAt = 0
                             maintenance = false
                         }
                         event("recording_started", details: ["reason": "clear_completed"])
@@ -590,6 +743,7 @@ nonisolated final class RecordingStore: @unchecked Sendable {
                 }
             }
         }
+        #endif
     }
 
     /// One inaccessible directory must not prevent deletion of the remaining recordings.

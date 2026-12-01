@@ -71,6 +71,70 @@ struct RecordingStoreTests {
         #expect(!files.fileExists(atPath: recordings.path))
     }
 
+    @MainActor
+    @Test func storedArchivePreservesNestedFileAndShareDismissalDeletesOnlyZIP() throws {
+        let files = FileManager.default
+        let run = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let nested = run.appendingPathComponent("nested")
+        try files.createDirectory(at: nested, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: run) }
+        let source = nested.appendingPathComponent("原图.jpg")
+        let original = Data((0..<150_000).map { UInt8(truncatingIfNeeded: $0) })
+        try original.write(to: source)
+        let url = try RecordingArchive.create(from: [run])
+        defer { try? files.removeItem(at: url) }
+        let archive = try Data(contentsOf: url)
+        func integer<T: FixedWidthInteger>(_ offset: Int, _: T.Type) -> T {
+            archive.withUnsafeBytes {
+                T(littleEndian: $0.loadUnaligned(fromByteOffset: offset, as: T.self))
+            }
+        }
+        let end = archive.count - 22
+        #expect(integer(end, UInt32.self) == 0x06054b50)
+        #expect(integer(end + 10, UInt16.self) == 1)
+        let central = Int(integer(end + 16, UInt32.self))
+        #expect(integer(central, UInt32.self) == 0x02014b50)
+        #expect(integer(central + 10, UInt16.self) == 0)
+        #expect(integer(central + 16, UInt32.self) == 0xd47035)
+        #expect(integer(central + 24, UInt32.self) == original.count)
+        let nameSize = Int(integer(central + 28, UInt16.self))
+        let name = String(
+            decoding: archive[(central + 46)..<(central + 46 + nameSize)],
+            as: UTF8.self
+        )
+        #expect(name == run.lastPathComponent + "/nested/原图.jpg")
+        let local = Int(integer(central + 42, UInt32.self))
+        #expect(integer(local, UInt32.self) == 0x04034b50)
+        #expect(integer(local + 14, UInt32.self) == 0xd47035)
+        let content = local + 30 + nameSize + Int(integer(local + 28, UInt16.self))
+        #expect(archive[content..<central] == original)
+
+        let model = ProbeViewModel(engine: ProbeEngine(), feedback: PathHaptics())
+        model.exportURL = url
+        model.finishSharing(url)
+        model.finishSharing(url)
+        #expect(model.exportURL == nil)
+        #expect(!files.fileExists(atPath: url.path))
+        #expect(try Data(contentsOf: source) == original)
+    }
+
+    @Test func looseFilesCannotCreateAnEmptyExport() async throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data().write(to: root)
+        defer { try? files.removeItem(at: root) }
+        let store = RecordingStore(root: root)
+        await flush(store)
+        try files.removeItem(at: root)
+        try files.createDirectory(at: root, withIntermediateDirectories: true)
+        try Data([1]).write(to: root.appendingPathComponent("stray"))
+        let result: Result<URL, Error> = await withCheckedContinuation { done in
+            store.export { done.resume(returning: $0) }
+        }
+        if case .failure(RecordingError.noData) = result { return }
+        Issue.record("A loose file must produce the no-data result")
+    }
+
     private actor StopBarrier {
         private var entered = false
         private var arrival: CheckedContinuation<Void, Never>?
@@ -233,6 +297,54 @@ struct RecordingStoreTests {
         await flush(store)
         #expect(store.status().error != nil)
         #expect(store.status().failed["events"] == 1)
+    }
+
+    @Test func rawAttachmentAndLifecycleSurviveAWriteFailure() async throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let store = RecordingStore(root: root)
+        await flush(store)
+        let run = root.appendingPathComponent(store.status().runID)
+        let blocked = run.appendingPathComponent("analysis.jsonl")
+        try files.createDirectory(at: blocked, withIntermediateDirectories: false)
+        store.submit(.analysis) { .init(json: Data("{}".utf8)) }
+        await flush(store)
+        #expect(store.status().failed["analysis"] == 1)
+        try files.removeItem(at: blocked)
+        store.submit(.analysis) { .init(json: Data("{}".utf8)) }
+        let original = Data([0xff, 0xd8, 0xff, 0xd9])
+        store.attachment(data: original, kind: "original", fileExtension: "JPEG")
+        store.flushSynchronously(lifecycle: "will_terminate")
+        let events = try String(
+            contentsOf: run.appendingPathComponent("events.jsonl"),
+            encoding: .utf8
+        )
+        let rows = try events.split(separator: "\n").map {
+            try #require(JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any])
+        }
+        let ref = try #require(rows.compactMap { $0["attachment"] as? [String: Any] }.first)
+        #expect(ref["codec"] as? String == "raw")
+        #expect(ref["sha256"] == nil)
+        let file = try #require(ref["file"] as? String)
+        let bin = try Data(contentsOf: run.appendingPathComponent(file))
+        #expect(bin == Data([4, 0, 0, 0, 4, 0, 0, 0]) + original)
+        #expect(events.contains("will_terminate"))
+        #expect(store.status().written["analysis"] == 1)
+
+        func manifest(_ directory: URL) throws -> [String: Any] {
+            let data = try Data(contentsOf: directory.appendingPathComponent("manifest.json"))
+            return try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        }
+        await withCheckedContinuation { done in store.suspend { done.resume() } }
+        let sealed = try manifest(run)
+        #expect(sealed["segmentFailed"] as? [String: Int] == ["analysis": 1])
+        #expect(sealed["lastSequence"] as? Int == 5)
+        store.event("next")
+        await withCheckedContinuation { done in store.suspend { done.resume() } }
+        let next = try manifest(root.appendingPathComponent(store.status().runID))
+        #expect(next["segmentFailed"] as? [String: Int] == [:])
+        #expect(next["complete"] as? Bool == true)
     }
 
     @Test func videoKeepsNativeDimensionsAndSourceTimestamps() async throws {

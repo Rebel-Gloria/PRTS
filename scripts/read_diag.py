@@ -15,6 +15,7 @@ from pathlib import Path
 from summarize_session import stats
 
 MAX_ATTACHMENT = 64 * 1024 * 1024
+VIDEO_NAME = r"rgb-[A-Za-z0-9-]+\.mp4"
 MEDIA_SUFFIXES = {
     "externalImageFiles": {".jpg", ".jpeg", ".png", ".heic"},
     "videoFiles": {".mp4", ".mov"},
@@ -39,15 +40,18 @@ def records(path, issues):
 
 
 def attachment(directory, ref):
+    if not isinstance(ref, dict):
+        raise ValueError("invalid attachment reference")
     name = ref.get("file", "")
-    if not re.fullmatch(r"data-[0-9]{5,}\.bin", name) or ref.get("codec") != "deflate-raw":
+    codec = ref.get("codec")
+    if not re.fullmatch(r"data-[0-9]{5,}\.bin", name) or codec not in ("raw", "deflate-raw"):
         raise ValueError("invalid attachment filename or codec")
     offset, length, expected = (
         ref.get(k) for k in ("offset", "compressedBytes", "uncompressedBytes")
     )
     if not all(isinstance(x, int) and not isinstance(x, bool) for x in (offset, length, expected)):
         raise ValueError("invalid attachment sizes")
-    if offset < 0 or not 0 < length <= MAX_ATTACHMENT or not 0 <= expected <= MAX_ATTACHMENT:
+    if offset < 0 or not 0 <= length <= MAX_ATTACHMENT or not 0 <= expected <= MAX_ATTACHMENT:
         raise ValueError("attachment outside size bounds")
     path = directory / name
     if path.is_symlink():
@@ -60,11 +64,24 @@ def attachment(directory, ref):
         encoded = f.read(length)
         if len(encoded) != length:
             raise ValueError("truncated binary payload")
-    decoder = zlib.decompressobj(-15)
-    raw = decoder.decompress(encoded, expected + 1)
-    if len(raw) != expected or not decoder.eof or decoder.unused_data or decoder.unconsumed_tail:
-        raise ValueError("invalid decompressed size or stream")
-    if hashlib.sha256(raw).hexdigest() != ref.get("sha256"):
+    if codec == "raw":
+        if length != expected:
+            raise ValueError("invalid raw attachment size")
+        raw = encoded
+    else:
+        decoder = zlib.decompressobj(-15)
+        try:
+            raw = decoder.decompress(encoded, expected + 1)
+        except zlib.error as error:
+            raise ValueError("invalid deflate stream") from error
+        if (
+            len(raw) != expected
+            or not decoder.eof
+            or decoder.unused_data
+            or decoder.unconsumed_tail
+        ):
+            raise ValueError("invalid decompressed size or stream")
+    if ref.get("sha256") and hashlib.sha256(raw).hexdigest() != ref["sha256"]:
         raise ValueError("attachment checksum mismatch")
     return raw
 
@@ -168,7 +185,7 @@ def mesh_frame(raw):
 
 
 def summarize(directory, verify=False):
-    manifest = json.loads((directory / "manifest.json").read_text())
+    manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
     issues = []
     output = {
         "runID": manifest.get("runID"),
@@ -188,7 +205,9 @@ def summarize(directory, verify=False):
         "attachmentErrors": [],
     }
     if (directory / "status.json").exists():
-        output["status"] = json.loads((directory / "status.json").read_text())
+        output["status"] = json.loads((directory / "status.json").read_text(encoding="utf-8"))
+    elif manifest.get("format") == "prts-recording":
+        output["status"] = manifest.get("status", {})
     tracking, depth, blocks, models, geometry, guidance, phases = (Counter() for _ in range(7))
     event_attachments = Counter()
     reference_modes, surface_modes = Counter(), Counter()
@@ -373,11 +392,14 @@ def summarize(directory, verify=False):
     for path in directory.rglob("*"):
         for kind, suffixes in MEDIA_SUFFIXES.items():
             if path.suffix.lower() in suffixes and path.is_file():
-                files[kind].append(str(path.relative_to(directory)))
+                files[kind].append(path.relative_to(directory).as_posix())
     for names in files.values():
         names.sort()
     video_records = output["counts"]["video"]
-    output["unexpectedImageFiles"] = sorted(files["externalImageFiles"] + files["videoFiles"])
+    unexpected_video = files["videoFiles"]
+    if manifest.get("format") == "prts-recording":
+        unexpected_video = [name for name in unexpected_video if not re.fullmatch(VIDEO_NAME, name)]
+    output["unexpectedImageFiles"] = sorted(files["externalImageFiles"] + unexpected_video)
     output["observedMedia"] = {
         **files,
         "eventAttachments": dict(event_attachments),

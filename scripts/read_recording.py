@@ -9,7 +9,7 @@ import tempfile
 import zipfile
 from pathlib import Path, PurePosixPath
 
-from read_diag import attachment, depth_frame, records
+from read_diag import VIDEO_NAME, attachment, depth_frame, records
 
 
 def extract(archive_path, output):
@@ -39,7 +39,11 @@ def sensor_frame(raw):
     if not 0 < length <= len(raw) - 4:
         raise ValueError("Invalid sensor header length")
     header = json.loads(raw[4 : 4 + length])
-    if header.get("kind") != "sensor_frame" or header.get("schemaVersion") != 1:
+    if (
+        not isinstance(header, dict)
+        or header.get("kind") != "sensor_frame"
+        or header.get("schemaVersion") != 1
+    ):
         raise ValueError("Unsupported sensor packet")
     payload = memoryview(raw)[4 + length :]
     end = 0
@@ -102,24 +106,36 @@ def audio_packets(raw):
 
 def validate(directory):
     issues = []
+    warnings = []
     runs = []
     for manifest in sorted(directory.rglob("manifest.json")):
         run = manifest.parent
-        metadata = json.loads(manifest.read_text(encoding="utf-8"))
-        if metadata.get("format") != "prts-recording":
+        try:
+            metadata = json.loads(manifest.read_text(encoding="utf-8"))
+            if not isinstance(metadata, dict):
+                raise ValueError("Invalid manifest object")
+            if metadata.get("format") != "prts-recording":
+                continue
+            if type(metadata.get("schemaVersion", 0)) is not int:
+                raise ValueError("Invalid manifest schema version")
+            if not isinstance(metadata.get("status", {}), dict):
+                raise ValueError("Invalid recorder status")
+        except (OSError, ValueError) as error:
+            issues.append({"file": manifest.relative_to(directory).as_posix(), "error": str(error)})
             continue
         count = 0
         video_files = set()
         actual_counts = {}
         sequences = set()
-        strict = metadata.get("schemaVersion", 0) >= 3
+        legacy = metadata.get("schemaVersion", 0) < 3
+        strict = not legacy and metadata.get("finalized") is True
         expected_counts = metadata.get("recordCounts")
         if strict and not isinstance(expected_counts, dict):
             issues.append({"run": run.name, "error": "Missing per-segment record counts"})
             expected_counts = {}
-        if not strict:
-            issues.append(
-                {"run": run.name, "error": "Legacy manifest cannot verify stream completeness"}
+        if legacy:
+            warnings.append(
+                {"run": run.name, "warning": "Legacy manifest cannot verify stream completeness"}
             )
         for path in sorted(run.glob("*.jsonl")):
             actual_counts[path.stem] = 0
@@ -146,20 +162,24 @@ def validate(directory):
                     if path.name == "video.jsonl":
                         payload = record["payload"]
                         name = payload["file"]
-                        if not re.fullmatch(r"rgb-[A-Za-z0-9-]+\.mp4", name):
+                        if not re.fullmatch(VIDEO_NAME, name):
                             raise ValueError("Invalid video path")
                         if not (run / name).is_file() or (run / name).is_symlink():
                             raise ValueError("Missing video")
                         if payload["width"] <= 0 or payload["height"] <= 0 or payload["pts"] < 0:
                             raise ValueError("Invalid video dimensions/timestamp")
                         video_files.add(name)
-                except (ValueError, KeyError, OSError, TypeError) as error:
+                except (ValueError, KeyError, OSError, TypeError, AttributeError) as error:
                     issues.append({"file": str(path.relative_to(directory)), "error": str(error)})
         if strict:
             for stream in set(actual_counts) | set(expected_counts):
                 expected = expected_counts.get(stream, 0)
                 actual = actual_counts.get(stream, 0)
-                if type(expected) is not int or expected < 0 or actual != expected:
+                if stream not in actual_counts:
+                    issues.append(
+                        {"run": run.name, "error": "Missing record stream", "stream": stream}
+                    )
+                elif type(expected) is not int or expected < 0 or actual != expected:
                     issues.append(
                         {
                             "run": run.name,
@@ -168,10 +188,6 @@ def validate(directory):
                             "expected": expected,
                             "actual": actual,
                         }
-                    )
-                elif expected > 0 and stream not in actual_counts:
-                    issues.append(
-                        {"run": run.name, "error": "Missing record stream", "stream": stream}
                     )
             last = metadata.get("lastSequence")
             if (
@@ -183,25 +199,26 @@ def validate(directory):
                 issues.append({"run": run.name, "error": "Record sequence is incomplete"})
         status = metadata.get("status", {})
         if not metadata.get("finalized"):
-            issues.append(
-                {"run": run.name, "error": "Unfinished recording; final tail may be missing"}
+            warnings.append(
+                {"run": run.name, "warning": "Unfinished recording; final tail may be missing"}
             )
-        if (
-            status.get("error")
-            or any(metadata.get("segmentDropped", status.get("dropped", {})).values())
-            or any(status.get("failed", {}).values())
-        ):
-            issues.append(
+        dropped = metadata.get("segmentDropped", status.get("dropped", {}))
+        failed = metadata.get("segmentFailed", status.get("failed", {}))
+        if dropped:
+            warnings.append({"run": run.name, "warning": "Dropped records", "counts": dropped})
+        if failed or status.get("error"):
+            warnings.append(
                 {
                     "run": run.name,
-                    "error": "Recorder reports missing or failed data",
-                    "status": status,
+                    "warning": "Recorder failure",
+                    "counts": failed,
+                    "error": status.get("error"),
                 }
             )
         runs.append({"run": run.name, "records": count, "videos": len(video_files)})
     if not runs:
         issues.append({"error": "No PRTS recording manifests found"})
-    return {"runs": runs, "issues": issues, "videoDecodeVerified": False}
+    return {"runs": runs, "issues": issues, "warnings": warnings, "videoDecodeVerified": False}
 
 
 def main():

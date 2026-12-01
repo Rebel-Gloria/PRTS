@@ -15,11 +15,13 @@ import SwiftUI
 import UIKit
 
 struct ContentView: View {
+    #if PRTS_DEV
     var startAutomatically = false
     var initialError: String?
     var restartApplication: (Bool, String?) -> Void = { _, _ in }
     @State private var initialStartHandled = false
     @State private var resettingRecording = false
+    #endif
     @StateObject private var camera = CameraManager()
     @StateObject private var photo = PhotoDescriptionCoordinator()
     @StateObject private var liveCaption = LiveCaptionSession()
@@ -58,7 +60,15 @@ struct ContentView: View {
                 Color.appBackground
                     .ignoresSafeArea()
 
+                #if PRTS_DEV
+                if resettingRecording {
+                    Color.appBackground
+                } else {
+                    cameraSurface
+                }
+                #else
                 cameraSurface
+                #endif
 
                 LinearGradient(
                     colors: [.black.opacity(0.64), .clear, .black.opacity(0.82)],
@@ -129,13 +139,19 @@ struct ContentView: View {
             }
             .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(isPresented: $isShowingSettings) {
+                #if PRTS_DEV
                 SettingsView(model: camera.model, resetRecordings: resetRecordings)
+                #else
+                SettingsView(model: camera.model)
+                #endif
             }
             .sheet(isPresented: $isShowingUserGuide) {
                 UserGuideView().environmentObject(speechManager)
             }
             .onChange(of: camera.state) { _, newState in
+                #if PRTS_DEV
                 guard !resettingRecording else { return }
+                #endif
                 if newState != .running && (homeFeedbackEnabled || !camera.requestedRunning) {
                     liveCaption.stop()
                     photo.cancel()
@@ -151,7 +167,9 @@ struct ContentView: View {
                 if newState == .running { hapticManager.cameraStarted() }
             }
             .onReceive(pollTimer) { _ in
+                #if PRTS_DEV
                 guard !resettingRecording else { return }
+                #endif
                 // Text reading owns the voice until it ends; route speech would cut into the text.
                 let reading = textReading.phase != .idle
                 let suspendHaptics =
@@ -219,11 +237,16 @@ struct ContentView: View {
                 if shown { speechManager.stopCurrentSpeech() }
             }
             .onChange(of: lowVisionMode) { _, enabled in
-                if !resettingRecording { camera.setLowVisionMode(enabled) }
+                #if PRTS_DEV
+                guard !resettingRecording else { return }
+                #endif
+                camera.setLowVisionMode(enabled)
             }
             .onChange(of: isShowingUserGuide) { _, _ in updateFeatureFeedback() }
             .onChange(of: scenePhase) { _, phase in
+                #if PRTS_DEV
                 guard !resettingRecording else { return }
+                #endif
                 if phase == .active {
                     pointerCannotHold = Self.assistivePointerRunning
                     if audioInterrupted { recoverInterruptedAudio() }
@@ -241,13 +264,17 @@ struct ContentView: View {
                 runPendingCommand()
             }
             .onAppear {
+                #if PRTS_DEV
                 guard !resettingRecording else { return }
+                #endif
                 camera.setLowVisionMode(lowVisionMode)
+                #if PRTS_DEV
                 if !initialStartHandled {
                     initialStartHandled = true
                     camera.model.errorMessage = initialError
                     if startAutomatically { camera.startCamera() }
                 }
+                #endif
                 updateFeatureFeedback()
                 camera.poll(suspendFeedback: true)
                 if homeFeedbackEnabled { speechManager.speakHomeScreen(cameraState: camera.state) }
@@ -313,12 +340,18 @@ struct ContentView: View {
             .onReceive(
                 NotificationCenter.default.publisher(for: UIApplication.willTerminateNotification)
             ) { _ in
-                camera.model.engine.diagnostics.journal.flush(lifecycle: "will_terminate")
+                #if PRTS_DEV
+                camera.model.engine.diagnostics.journal.flushSynchronously(
+                    lifecycle: "will_terminate"
+                )
+                #endif
                 speechManager.stopCurrentSpeech()
             }
         }
 
+        #if PRTS_DEV
         .disabled(resettingRecording)
+        #endif
         .tint(.appAccent)
         .preferredColorScheme(.dark)
     }
@@ -327,7 +360,10 @@ struct ContentView: View {
     private var guidanceSuppressed: Bool { lowVisionMode || isShowingUserGuide }
 
     private var homeActionsAvailable: Bool {
-        !resettingRecording && !isShowingSettings && !isShowingUserGuide
+        #if PRTS_DEV
+        if resettingRecording { return false }
+        #endif
+        return !isShowingSettings && !isShowingUserGuide
     }
 
     private var homeFeedbackEnabled: Bool {
@@ -358,8 +394,8 @@ struct ContentView: View {
         }
     }
 
+    #if PRTS_DEV
     private func resetRecordings() {
-        #if PRTS_DEV
         guard !resettingRecording, !camera.model.exporting else { return }
         let resume = camera.requestedRunning
         resettingRecording = true
@@ -392,8 +428,8 @@ struct ContentView: View {
                 }
             }
         }
-        #endif
     }
+    #endif
 
     private var isLargeText: Bool { dynamicTypeSize.isAccessibilitySize }
 
@@ -467,9 +503,7 @@ struct ContentView: View {
 
     @ViewBuilder
     private var cameraSurface: some View {
-        if resettingRecording {
-            Color.appBackground
-        } else if textReading.phase != .idle && !isShowingSettings {
+        if textReading.phase != .idle && !isShowingSettings {
             // Attaching the preview while the session is still being configured stalls the UI for seconds.
             if !noPreview && textReading.framesSeen > 0 {
                 CaptureSessionPreview(session: textReading.camera.session, rotation: .portrait)
@@ -609,7 +643,10 @@ struct ContentView: View {
 
     /// Starts the camera from a shortcut, or leaves text reading, once the app is active.
     private func runPendingCommand() {
-        guard !resettingRecording, scenePhase == .active, commands.startRequested else { return }
+        #if PRTS_DEV
+        guard !resettingRecording else { return }
+        #endif
+        guard scenePhase == .active, commands.startRequested else { return }
         commands.startRequested = false
         isShowingSettings = false
         isShowingUserGuide = false
