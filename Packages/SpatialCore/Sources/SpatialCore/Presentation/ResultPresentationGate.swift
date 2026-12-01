@@ -1,7 +1,7 @@
 import Foundation
 
 /// Shared by publication, rendering, UI and recording. Direction stability gates guidance only.
-/// The app combines running/frozen/thermal availability into `enabled` and supplies the latest frame.
+/// The app sets `enabled` from session state, geometry availability and thermal limits.
 public struct ResultPresentationGate: Sendable {
     public var enabled = false
     public var trackingNormal = false

@@ -4,22 +4,15 @@ import SpatialCore
 import simd
 
 /// Cross-queue state snapshot whose fields may come from different processing stages.
-/// Validate results through activeGeometryResult(now:), activeGuidanceResult(now:),
-/// activeSurfacePresentation(now:), activeRouteProjection(now:), activePath(now:),
-/// activeWaypointUpdate(now:) or pathHeading(now:) as appropriate; monocular results use
-/// activeMonocular and retainedNativeGround(now:).
+/// Use the presentation gates to check result freshness before rendering or issuing feedback.
 struct SharedSnapshot: Sendable {
     var usesMonocular = false
     var orientation: ImageOrientation = .portrait
     var monocular: MonocularFrame?
-    var frozenMonocular: MonocularFrame?
     var monocularStatus = "等待模型推理"
     var nativePlanes: [NativePlaneObservation] = []
-    var nativePlaneFrameID: UInt64 = 0
     var frame: FrameSnapshot?
-    var frozen: FrameSnapshot?
     var result: AnalysisResult?
-    var surfaceHistory = SurfaceHistory()
     var pathOptions = PathOptions()
     var pathUpdate = PathUpdate()
     var waypointSurvey = WaypointSurvey()
@@ -49,30 +42,17 @@ struct SharedSnapshot: Sendable {
     var thermalRaw = 0
     var meshDrops = 0
     var activeMonocular: MonocularFrame? {
-        let prediction = frozen != nil ? frozenMonocular : monocular
-        guard usesMonocular, running, !interrupted, let prediction, prediction.frame.epoch == epoch,
-            prediction.frame.parameterVersion == parameterVersion
+        guard usesMonocular, running, !interrupted, let prediction = monocular,
+            prediction.frame.epoch == epoch, prediction.frame.parameterVersion == parameterVersion
         else { return nil }
-        if frozen == nil
-            && ProcessInfo.processInfo.systemUptime - prediction.frame.frame.timestamp
-                > parameters.maxResultAge
+        if ProcessInfo.processInfo.systemUptime - prediction.frame.frame.timestamp
+            > parameters.maxResultAge
         {
             return nil
         }
         return prediction
     }
-    /// Only a bounded historical OUTLINE can survive a brief missing native plane snapshot.
-    func retainedNativeGround(now: Double) -> NativePlaneObservation? {
-        guard running, geometryEnabled, frozen == nil, let prediction = activeMonocular,
-            prediction.frame.id >= minimumGeometryFrameID,
-            prediction.groundReference.mode == "retained_reference",
-            let plane = prediction.groundReference.plane,
-            prediction.groundReference.age + max(0, now - prediction.frame.frame.timestamp) <= 2
-        else { return nil }
-        return plane
-    }
     var displayedFrame: FrameSnapshot? {
-        if let frozen { return frozen }
         if usesMonocular && options.needsDepthImage {
             return activeMonocular?.frame ?? frame
         }
@@ -82,7 +62,7 @@ struct SharedSnapshot: Sendable {
         var gate = ResultPresentationGate()
         guard let frame else { return gate }
         gate.enabled =
-            running && !interrupted && geometryEnabled && frozen == nil && thermalRaw < 3
+            running && !interrupted && geometryEnabled && thermalRaw < 3
             && frame.epoch == epoch
             && frame.parameterVersion == parameterVersion
         gate.trackingNormal = frame.trackingNormal
@@ -106,21 +86,6 @@ struct SharedSnapshot: Sendable {
     }
     var latestFeedbackFrameID: UInt64 {
         max(result?.frameID ?? 0, pathUpdate.continuity?.frameID ?? 0)
-    }
-    func activeSurfacePresentation(now: Double) -> SurfacePresentation? {
-        surfaceHistory.presentation(
-            current: activeGeometryResult(now: now),
-            gate: presentationGate,
-            pose: frame?.pose,
-            now: now
-        )
-    }
-    func activeRouteProjection(now: Double) -> RouteProjection? {
-        guard pathOptions.enabled, feedbackEvidence(now: now) != .fullFieldObstacle,
-            let projection = pathUpdate.projection,
-            projection.visible(gate: presentationGate, now: now)
-        else { return nil }
-        return projection
     }
     func activePath(now: Double) -> PathPresentation? {
         guard pathOptions.enabled, feedbackEvidence(now: now) != .fullFieldObstacle,

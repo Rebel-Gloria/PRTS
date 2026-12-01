@@ -38,15 +38,7 @@ public struct DiagnosticStatus: Codable, Sendable {
     public var dropped: [String: Int] = [:]
     public var failed: [String: Int] = [:]
     public var error: String?
-    public var limitReached = false
-    public var lastCheckpointUptime: Double = 0
     public var lastLifecycle = "launch"
-    public var maximumPendingObserved = 0
-    public var maximumPendingBytesObserved = 0
-    public var lastQueueWaitMS: Double = 0
-    public var lastEncodeMS: Double = 0
-    public var lastCompressionMS: Double = 0
-    public var lastWriteMS: Double = 0
     public var droppedTotal: Int { dropped.values.reduce(0, +) }
     public init() {}
 }

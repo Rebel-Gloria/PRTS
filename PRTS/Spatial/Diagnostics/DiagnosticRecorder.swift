@@ -67,7 +67,7 @@ nonisolated struct RenderDiagnostic: Codable, Sendable {
     let uptime: Double, sourceTimestamp: Double?, analysisFrameID: UInt64?,
         analysisTimestamp: Double?
     let geometryBlockReason: String?, guidanceBlockReason: String?, modelBlockReasons: [String]
-    let running: Bool, frozen: Bool
+    let running: Bool
     let options: RenderOptions
     let surfaceVertices: Int, blockingVertices: Int, channelVertices: Int
     let cpuMS: Double, drawableWidth: Double, drawableHeight: Double

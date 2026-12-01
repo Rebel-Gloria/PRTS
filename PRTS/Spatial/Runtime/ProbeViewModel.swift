@@ -21,7 +21,6 @@ final class ProbeViewModel: ObservableObject {
         set {
             var updated = options
             updated.showMesh = newValue
-            if newValue { updated.showPath = false }
             options = updated
             UserDefaults.standard.set(newValue, forKey: Self.scanMeshKey)
         }

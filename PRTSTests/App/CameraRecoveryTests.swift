@@ -654,15 +654,13 @@ struct CameraRecoveryTests {
         defer {
             UserDefaults.standard.set(saved, forKey: ProbeViewModel.scanMeshKey)
         }
-        var updates: [(Bool, Bool)] = []
+        var updates: [RenderOptions] = []
         let observation = model.$options.dropFirst().sink {
-            updates.append(($0.showMesh, $0.showPath))
+            updates.append($0)
         }
         let enabled = !model.scanMesh
         model.scanMesh = enabled
-        #expect(updates.count == 1)
-        #expect(updates[0].0 == enabled)
-        #expect(!updates[0].1)
+        #expect(updates == [.product(scanMesh: enabled)])
         withExtendedLifetime(observation) {}
     }
 }

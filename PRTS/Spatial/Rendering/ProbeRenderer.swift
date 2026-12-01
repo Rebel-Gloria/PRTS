@@ -1,4 +1,4 @@
-/// Metal renderer for RGB/depth and world-space overlays. It never performs sensor analysis.
+/// Metal renderer for RGB/depth and the optional scan mesh. It never performs sensor analysis.
 /// This is the app's runtime implementation; the same-named type in Experiments/SpatialProbe/
 /// is a frozen reference excluded from the app build.
 
@@ -21,10 +21,17 @@ private struct TextureLifetime: @unchecked Sendable {
     let textures: [CVMetalTexture]
     let frame: FrameSnapshot?
 }
+/// Scan mesh vertex layout shared with ProbeShaders.
+nonisolated struct WorldVertex: Sendable {
+    var position: SIMD4<Float>
+    var color: SIMD4<Float>
+    init(_ p: V3, _ c: SIMD4<Float>) {
+        position = SIMD4(p, 1)
+        color = c
+    }
+}
 private struct MeshBuffers {
     let revision: UInt64
-    let triangles: MTLBuffer?
-    let triangleCount: Int
     let lines: MTLBuffer?
     let lineCount: Int
 }
@@ -68,25 +75,6 @@ final class ProbeRenderer: NSObject, MTKViewDelegate {
     private var dummyConfidence: MTLTexture?
     private var meshes: [String: MeshBuffers] = [:]
     private var meshEpoch: UInt64 = 0
-    private var nativePlaneBuffer: MTLBuffer?
-    private var nativePlaneCount = 0
-    private var nativePlaneKey = ""
-    private var surfaceBuffer: MTLBuffer?
-    private var surfaceCount = 0
-    private var surfaceKey = ""
-    private var blockingBuffer: MTLBuffer?
-    private var blockingCount = 0
-    private var blockingLines: MTLBuffer?
-    private var blockingLineCount = 0
-    private var gridBuffer: MTLBuffer?
-    private var gridCount = 0
-    private var channelBuffer: MTLBuffer?
-    private var channelCount = 0
-    private var pathBuffer: MTLBuffer?
-    private var pathCount = 0
-    private var pathApproachCount = 0, pathTargetCount = 0
-    private var pathKey = ""
-    private var analysisKey: String = ""
     private var lastDraw: Double = 0
     private var fps: Double = 0
     private let inFlight = DispatchSemaphore(value: 2)
@@ -232,26 +220,6 @@ final class ProbeRenderer: NSObject, MTKViewDelegate {
         else { return nil }
         return (texture, ref)
     }
-    private func updateNativePlanes(_ s: SharedSnapshot) {
-        let key = "\(s.epoch):\(s.nativePlaneFrameID)"
-        guard key != nativePlaneKey else { return }
-        nativePlaneKey = key
-        var planes = s.nativePlanes
-        let retained = s.retainedNativeGround(now: ProcessInfo.processInfo.systemUptime)
-        if let retained, !planes.contains(where: { $0.id == retained.id }) {
-            planes.append(retained)
-        }
-        let vertices = ProbeOverlayGeometry.nativePlanes(planes, retainedPlaneID: retained?.id)
-        nativePlaneCount = vertices.count
-        nativePlaneBuffer =
-            vertices.isEmpty
-            ? nil
-            : device?.makeBuffer(
-                bytes: vertices,
-                length: vertices.count * MemoryLayout<WorldVertex>.stride,
-                options: .storageModeShared
-            )
-    }
     func draw(in view: MTKView) {
         let start = ProcessInfo.processInfo.systemUptime
         let s = store.read()
@@ -276,20 +244,12 @@ final class ProbeRenderer: NSObject, MTKViewDelegate {
             return
         }
         var retainedTextures: [CVMetalTexture] = []
-        var drawnSurfaces = 0
-        var drawnBlocking = 0
-        var drawnChannels = 0
-        var drawnNativePlanes = 0
         var rgbSubmitted = false
         var imageTransform: [Double]?
         var contentRect: [Double]?
         let snapshot = s.displayedFrame
         let prediction = s.activeMonocular
         let logRender = (s.running || s.frame != nil) && diagnostics.isEnabled
-        let surface = s.options.showSurfaceModel ? s.activeSurfacePresentation(now: start) : nil
-        // Dev records path freshness even when the path itself is hidden.
-        let predictedPath = s.options.showPath || logRender ? s.activePath(now: start) : nil
-        var drawnPath = 0
         if let frame = snapshot, s.running, let imagePipeline, let worldPipeline,
             let y = texture(frame.frame.capturedImage, format: .r8Unorm),
             let cbcr = texture(frame.frame.capturedImage, format: .rg8Unorm, plane: 1)
@@ -400,133 +360,26 @@ final class ProbeRenderer: NSObject, MTKViewDelegate {
             encoder.setFragmentTexture(confidence?.0 ?? dummyConfidence, index: 3)
             encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
             rgbSubmitted = s.options.showCameraImage && s.options.layer == .rgb
-            encoder.setRenderPipelineState(worldPipeline)
-            encoder.setDepthStencilState(worldDepth)
-            encoder.setCullMode(.none)
-            encoder.setVertexBytes(&uniforms, length: MemoryLayout<ShaderUniforms>.stride, index: 1)
-            if s.options.showOverlays, s.frozen == nil, frame.trackingNormal,
+            if s.options.showMesh, frame.trackingNormal,
                 start - frame.frame.timestamp <= s.parameters.maxResultAge
             {
-                if s.usesMonocular, s.options.showFloor,
-                    s.nativePlaneFrameID >= s.minimumGeometryFrameID, s.geometryEnabled,
-                    (s.nativePlanes.first.map({ start - $0.timestamp <= 1 }) == true
-                        || s.retainedNativeGround(now: start) != nil)
-                {
-                    updateNativePlanes(s)
-                    if let nativePlaneBuffer, nativePlaneCount > 0 {
-                        encoder.setVertexBuffer(nativePlaneBuffer, offset: 0, index: 0)
-                        encoder.drawPrimitives(
-                            type: .line,
-                            vertexStart: 0,
-                            vertexCount: nativePlaneCount
-                        )
-                        drawnNativePlanes = nativePlaneCount
-                    }
-                }
-                let showGrid = s.options.showGrid && !s.options.showSurfaceModel
-                let showBlocking = s.options.showSurfaceModel && s.options.showBlockingColumns
-                let showChannels =
-                    s.options.showPath && !s.pathOptions.enabled && s.options.showChannels
-                if showGrid || showBlocking || showChannels {
-                    updateAnalysisBuffers(s.activeGeometryResult(now: start), epoch: s.epoch)
-                }
-                if s.options.showSurfaceModel { updateSurfaceBuffers(surface) }
-                if s.options.showSurfaceModel, let surfaceBuffer, surfaceCount > 0 {
-                    encoder.setVertexBuffer(surfaceBuffer, offset: 0, index: 0)
-                    encoder.drawPrimitives(
-                        type: surface?.historical == true ? .line : .triangle,
-                        vertexStart: 0,
-                        vertexCount: surfaceCount
-                    )
-                    drawnSurfaces = surfaceCount
-                }
-                if s.options.showMesh || (s.options.showFloor && !s.options.showSurfaceModel) {
-                    updateMeshBuffers(s)
-                    for mesh in meshes.values {
-                        if s.options.showFloor && !s.options.showSurfaceModel,
-                            let b = mesh.triangles, mesh.triangleCount > 0
-                        {
-                            encoder.setVertexBuffer(b, offset: 0, index: 0)
-                            encoder.drawPrimitives(
-                                type: .triangle,
-                                vertexStart: 0,
-                                vertexCount: mesh.triangleCount
-                            )
-                        }
-                        if s.options.showMesh, let b = mesh.lines, mesh.lineCount > 0 {
-                            encoder.setVertexBuffer(b, offset: 0, index: 0)
-                            encoder.drawPrimitives(
-                                type: .line,
-                                vertexStart: 0,
-                                vertexCount: mesh.lineCount
-                            )
-                        }
-                    }
-                }
-                // Diagnostic overlay is intentionally x-ray: scene mesh must not hide unknown regions behind obstacles.
-                encoder.setDepthStencilState(noDepth)
-                if showGrid, let gridBuffer, gridCount > 0 {
-                    encoder.setVertexBuffer(gridBuffer, offset: 0, index: 0)
-                    encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: gridCount)
-                }
-                // Red air-space is an explicit exclusion column, not a measured opaque surface.
-                if showBlocking {
-                    if let blockingBuffer, blockingCount > 0 {
-                        encoder.setVertexBuffer(blockingBuffer, offset: 0, index: 0)
-                        encoder.drawPrimitives(
-                            type: .triangle,
-                            vertexStart: 0,
-                            vertexCount: blockingCount
-                        )
-                        drawnBlocking = blockingCount
-                    }
-                    if let blockingLines, blockingLineCount > 0 {
-                        encoder.setVertexBuffer(blockingLines, offset: 0, index: 0)
-                        encoder.drawPrimitives(
-                            type: .line,
-                            vertexStart: 0,
-                            vertexCount: blockingLineCount
-                        )
-                    }
-                }
-                if s.options.showPath {
-                    updatePathBuffer(
-                        predictedPath,
-                        projection: s.activeRouteProjection(
-                            now: ProcessInfo.processInfo.systemUptime
-                        )
-                    )
-                }
-                if s.options.showPath, let pathBuffer, pathCount > 0 {
-                    // World-locked routes are annotations. A noisy floor triangle must not
-                    // alternately cover/reveal a fixed world line (apparent broken dashes).
-                    if s.pathUpdate.occupancyFilter != nil { encoder.setDepthStencilState(noDepth) }
-                    encoder.setVertexBuffer(pathBuffer, offset: 0, index: 0)
-                    encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: pathCount)
-                    drawnPath = pathCount
-                    encoder.setDepthStencilState(worldDepth)
-                }
-                // Legacy multi-sector diagnostics remain available only when single-path mode is off.
-                if showChannels,
-                    s.activeGuidanceResult(now: start) != nil, let channelBuffer, channelCount > 0
-                {
-                    encoder.setVertexBuffer(channelBuffer, offset: 0, index: 0)
-                    encoder.drawPrimitives(type: .line, vertexStart: 0, vertexCount: channelCount)
-                    drawnChannels = channelCount
+                encoder.setRenderPipelineState(worldPipeline)
+                encoder.setDepthStencilState(worldDepth)
+                encoder.setCullMode(.none)
+                encoder.setVertexBytes(
+                    &uniforms,
+                    length: MemoryLayout<ShaderUniforms>.stride,
+                    index: 1
+                )
+                updateMeshBuffers(s)
+                for mesh in meshes.values {
+                    guard let lines = mesh.lines, mesh.lineCount > 0 else { continue }
+                    encoder.setVertexBuffer(lines, offset: 0, index: 0)
+                    encoder.drawPrimitives(type: .line, vertexStart: 0, vertexCount: mesh.lineCount)
                 }
             }
         } else if !s.running {
             meshes.removeAll()
-            gridBuffer = nil
-            surfaceBuffer = nil
-            surfaceCount = 0
-            blockingBuffer = nil
-            blockingCount = 0
-            blockingLines = nil
-            blockingLineCount = 0
-            channelBuffer = nil
-            analysisKey = ""
-            surfaceKey = ""
         }
         encoder.endEncoding()
         let end = ProcessInfo.processInfo.systemUptime
@@ -539,6 +392,7 @@ final class ProbeRenderer: NSObject, MTKViewDelegate {
         let delta = result.flatMap { r in snapshot.map { ($0.frame.timestamp - r.timestamp) * 1000 }
         }
         if logRender {
+            let predictedPath = s.activePath(now: start)
             let geometryReason =
                 s.result.map { s.presentationGate.geometryBlockReason($0, now: start) }
                 ?? "no_analysis_result"
@@ -551,20 +405,10 @@ final class ProbeRenderer: NSObject, MTKViewDelegate {
                     routeContext: s.pathUpdate.continuity,
                     routePublicationReason: s.routePublicationReason,
                     routePublishTime: s.routePublishTime,
-                    routePresentationReason: drawnPath == 0
-                        ? (s.pathUpdate.waypointGuidance?.scenario == .clear
-                            ? "front_clear_no_route" : "not_submitted_display_gate_or_no_geometry")
-                        : predictedPath?.path.planningPolicy == .obstacleVeto
-                            ? "obstacle_veto"
-                            : predictedPath != nil
-                                ? (predictedPath!.historical
-                                    ? "historically_supported" : "current_supported")
-                                : (s.activeRouteProjection(now: start) != nil
-                                    ? "direction_projection_only" : s.pathUpdate.reason),
-                    routeDisplayedVerifiedLength: drawnPath > 0
-                        && predictedPath?.path.verifiedEvidence == true
-                        ? predictedPath?.path.length : 0,
-                    routeDisplayedPlannedLength: drawnPath > 0 ? predictedPath?.path.length : 0,
+                    routePresentationReason: s.pathUpdate.waypointGuidance?.scenario == .clear
+                        ? "front_clear_no_route" : "not_submitted_display_gate_or_no_geometry",
+                    routeDisplayedVerifiedLength: 0,
+                    routeDisplayedPlannedLength: 0,
                     renderID: renderID,
                     epoch: s.epoch,
                     frameID: snapshot?.id,
@@ -576,11 +420,10 @@ final class ProbeRenderer: NSObject, MTKViewDelegate {
                     guidanceBlockReason: guidanceReason,
                     modelBlockReasons: s.result?.diagnostics?.modelBlockReasons ?? [],
                     running: s.running,
-                    frozen: s.frozen != nil,
                     options: s.options,
-                    surfaceVertices: drawnSurfaces,
-                    blockingVertices: drawnBlocking,
-                    channelVertices: drawnChannels,
+                    surfaceVertices: 0,
+                    blockingVertices: 0,
+                    channelVertices: 0,
                     cpuMS: (end - start) * 1000,
                     drawableWidth: Double(view.drawableSize.width),
                     drawableHeight: Double(view.drawableSize.height),
@@ -588,21 +431,17 @@ final class ProbeRenderer: NSObject, MTKViewDelegate {
                     rgbSubmitted: rgbSubmitted,
                     imageDisplayTransform: imageTransform,
                     contentRect: contentRect,
-                    surfaceSourceFrameID: drawnSurfaces > 0 ? surface?.result.frameID : nil,
-                    surfacePresentationMode: drawnSurfaces > 0
-                        ? (surface?.historical == true ? "historical_wireframe" : "current_depth")
-                        : "none",
-                    surfaceAgeMS: drawnSurfaces > 0 ? surface.map { $0.age * 1000 } : nil,
+                    surfacePresentationMode: "none",
                     depthBackend: s.usesMonocular ? "apple_coreml_no_lidar" : "arkit_scene_depth",
-                    nativePlaneVertices: drawnNativePlanes,
+                    nativePlaneVertices: 0,
                     predictionSourceFrameID: prediction?.frame.id,
                     predictionScaleConfirmed: prediction?.calibration != nil,
                     pathID: predictedPath?.path.id,
                     pathHistorical: predictedPath?.historical,
                     pathAge: predictedPath?.age,
-                    pathVertices: drawnPath,
-                    pathApproachVertices: drawnPath > 0 ? pathApproachCount : 0,
-                    pathTargetVertices: drawnPath > 0 ? pathTargetCount : 0
+                    pathVertices: 0,
+                    pathApproachVertices: 0,
+                    pathTargetVertices: 0
                 )
             )
         }
@@ -684,7 +523,6 @@ final class ProbeRenderer: NSObject, MTKViewDelegate {
             let mesh = state.meshes.values.sorted(by: { $0.callbackTime > $1.callbackTime }).first(
                 where: { meshes[$0.id] == nil })
         else { return }
-        var floors: [WorldVertex] = []
         var lines: [WorldVertex] = []
         // Bound display detail only. CPU analysis and exported mesh preserve original geometry.
         let step = max(1, mesh.classifications.count / 6000)
@@ -697,14 +535,9 @@ final class ProbeRenderer: NSObject, MTKViewDelegate {
                 lines.append(WorldVertex(points[a], c))
                 lines.append(WorldVertex(points[b], c))
             }
-            if mesh.classifications[face] == 2 {
-                for p in points { floors.append(WorldVertex(p, SIMD4(0.1, 0.65, 1, 0.20))) }
-            }
         }
         meshes[mesh.id] = .init(
             revision: mesh.revision,
-            triangles: buffer(floors),
-            triangleCount: floors.count,
             lines: buffer(lines),
             lineCount: lines.count
         )
@@ -712,103 +545,5 @@ final class ProbeRenderer: NSObject, MTKViewDelegate {
     private func classColor(_ c: UInt8) -> SIMD4<Float> {
         // Both builds use the product accent, with a fainter floor.
         return c == 2 ? SIMD4(0.25, 0.95, 0.77, 0.28) : SIMD4(0.25, 0.95, 0.77, 0.6)
-    }
-    private func updateBlockingBuffers(_ model: BlockingVolumeModel?, grid: LocalGrid) {
-        guard let model else {
-            blockingBuffer = nil
-            blockingCount = 0
-            blockingLines = nil
-            blockingLineCount = 0
-            return
-        }
-        let geometry = ProbeOverlayGeometry.blockingColumns(model, grid: grid)
-        blockingBuffer = buffer(geometry.triangles)
-        blockingCount = geometry.triangles.count
-        blockingLines = buffer(geometry.lines)
-        blockingLineCount = geometry.lines.count
-    }
-    private func updatePathBuffer(_ presentation: PathPresentation?, projection: RouteProjection?) {
-        guard presentation != nil || projection != nil else {
-            pathBuffer = nil
-            pathCount = 0
-            pathApproachCount = 0
-            pathTargetCount = 0
-            pathKey = ""
-            return
-        }
-        // A proof suffix can expire between analysis frames. Include ALL geometry, not
-        // only the first point/frame ID, so the cached buffer cannot retain an expired tail.
-        let key =
-            "\(presentation?.path.epoch ?? projection?.epoch ?? 0):\(presentation?.path.parameterVersion ?? projection?.parameterVersion ?? 0):\(presentation?.path.id ?? 0):\(presentation?.path.validatedFrameID ?? 0):\(presentation?.path.points.hashValue ?? 0):\(String(describing: presentation?.approach.first)):\(presentation?.historical ?? false):\(projection?.frameID ?? 0)"
-        guard key != pathKey else { return }
-        pathKey = key
-        var meshes = presentation.map { PathDrawing.meshes($0) } ?? []
-        if let projection {
-            meshes.append(PathDrawing.projectionMesh(projection, observed: presentation))
-        }
-        var vertices: [WorldVertex] = []
-        pathApproachCount = 0
-        pathTargetCount = 0
-        for mesh in meshes {
-            let color: SIMD4<Float>
-            switch mesh.role {
-            case .unknownApproach:
-                color = SIMD4(0.1, 0.85, 1, 0.7)
-                pathApproachCount += mesh.vertices.count
-            case .prediction: color = SIMD4(0.65, 0.75, 1, 0.6)
-            case .history: color = SIMD4(1, 0.52, 0.08, 0.85)
-            case .observed, .planned: color = SIMD4(1, 0.96, 0.18, 1)
-            case .target:
-                color =
-                    (presentation?.historical == true && presentation?.path.worldLocked != true)
-                    ? SIMD4(1, 0.52, 0.08, 0.9) : SIMD4(1, 0.96, 0.18, 1)
-                pathTargetCount += mesh.vertices.count
-            }
-            vertices += mesh.vertices.map { WorldVertex($0, color) }
-        }
-        pathBuffer = buffer(vertices)
-        pathCount = vertices.count
-    }
-    private func updateSurfaceBuffers(_ presentation: SurfacePresentation?) {
-        guard let presentation, let model = presentation.result.surfaceModel else {
-            surfaceBuffer = nil
-            surfaceCount = 0
-            surfaceKey = ""
-            return
-        }
-        let result = presentation.result
-        let key =
-            "\(result.epoch)-\(result.parameterVersion)-\(result.frameID)-\(presentation.historical)"
-        guard key != surfaceKey else { return }
-        surfaceKey = key
-        let vertices = ProbeOverlayGeometry.surface(
-            model.triangles,
-            historical: presentation.historical
-        )
-        surfaceBuffer = buffer(vertices)
-        surfaceCount = vertices.count
-    }
-    private func updateAnalysisBuffers(_ result: AnalysisResult?, epoch: UInt64) {
-        guard let result, let grid = result.grid else {
-            analysisKey = ""
-            blockingBuffer = nil
-            blockingCount = 0
-            blockingLines = nil
-            blockingLineCount = 0
-            gridBuffer = nil
-            channelBuffer = nil
-            gridCount = 0
-            channelCount = 0
-            return
-        }
-        let key = "\(epoch)-\(result.parameterVersion)-\(result.frameID)"
-        guard key != analysisKey else { return }
-        analysisKey = key
-        updateBlockingBuffers(result.surfaceModel?.blockingVolume, grid: grid)
-        let geometry = ProbeOverlayGeometry.grid(grid, segments: result.segments)
-        gridBuffer = buffer(geometry.triangles)
-        gridCount = geometry.triangles.count
-        channelBuffer = buffer(geometry.lines)
-        channelCount = geometry.lines.count
     }
 }

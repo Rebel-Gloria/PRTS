@@ -33,7 +33,7 @@ final class FeedbackCoordinator: ObservableObject {
         now: Double
     ) -> GuidanceAlert? {
         guard snapshot.running, snapshot.pathOptions.enabled, snapshot.geometryEnabled,
-            !snapshot.interrupted, snapshot.frozen == nil, snapshot.thermalRaw < 3
+            !snapshot.interrupted, snapshot.thermalRaw < 3
         else {
             resetAlerts()
             return nil

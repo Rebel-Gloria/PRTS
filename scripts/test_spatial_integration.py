@@ -304,8 +304,10 @@ class SpatialIntegrationTests(unittest.TestCase):
         self.assertIn("routePlanningPolicy: RoutePlanningPolicy = .obstacleVeto", config)
         self.assertNotIn("#if", config)
         renderer = (ROOT / "PRTS/Spatial/Rendering/ProbeRenderer.swift").read_text(encoding="utf-8")
-        self.assertIn("presentation?.path.points.hashValue", renderer)
-        self.assertIn("routeDisplayedVerifiedLength:drawnPath > 0", renderer)
+        self.assertIn("if logRender { let predictedPath = s.activePath(now: start)", renderer)
+        self.assertIn("pathID: predictedPath?.path.id", renderer)
+        self.assertIn("routeDisplayedVerifiedLength: 0", renderer)
+        self.assertIn("routeDisplayedPlannedLength: 0", renderer)
 
     def test_model_matches_verified_probe(self):
         provenance = json.loads((PROBE / "App/Models/provenance.json").read_text(encoding="utf-8"))
@@ -330,12 +332,19 @@ class SpatialIntegrationTests(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertIn("s.options.showCameraImage ? 0 : 1", renderer)
-        self.assertIn("if s.options.showOverlays,s.frozen == nil", renderer)
-        self.assertIn("if s.options.showPath,let pathBuffer", renderer)
+        self.assertIn(
+            "if s.options.showMesh, frame.trackingNormal, "
+            "start - frame.frame.timestamp <= s.parameters.maxResultAge",
+            renderer,
+        )
+        self.assertIn(
+            "encoder.drawPrimitives(type: .line, vertexStart: 0, vertexCount: mesh.lineCount)",
+            renderer,
+        )
         self.assertIn("u.colorEncoding.z > 0.5 ?", shader)
         engine = (ROOT / "PRTS/Spatial/Runtime/ProbeEngine.swift").read_text(encoding="utf-8")
         self.assertNotIn("showCameraImage", engine)
-        self.assertNotIn("showOverlays", engine)
+        self.assertNotIn("showMesh", engine)
 
     def test_dev_recording_ui_replaces_manual_capture_and_demo_controls(self):
         home = (ROOT / "PRTS/Features/Home/ContentView.swift").read_text(encoding="utf-8")

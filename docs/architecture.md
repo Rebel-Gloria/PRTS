@@ -11,7 +11,7 @@ PRTS 由主应用和两个本地 Swift Package 组成。核心避障算法位于
 | `PRTS/App/` | 应用入口、Shortcuts 快捷指令与全局命令转发 | `PRTSApp`、`ToggleGuidanceIntent`、`HomeCommandCenter` |
 | `PRTS/Features/Home/` | 首页视图；协调各功能生命周期与 10 Hz 轮询 | `ContentView` |
 | `PRTS/Features/Guidance/` | 相机意图控制（`Capture/`）、预览视图（`Views/`）、语音振动反馈（`Feedback/`）与空间适配（`Integration/`） | `CameraManager`、`RGBCamera`、`FeedbackCoordinator`、`SpeechManager`、`PathHaptics` |
-| `PRTS/Spatial/` | ARKit 会话、帧快照、渲染器与诊断录制适配 | `ProbeEngine`、`ProbeViewModel`、`ProbeRenderer`、`ProbeOverlayGeometry` |
+| `PRTS/Spatial/` | ARKit 会话、帧快照、渲染器与诊断录制适配 | `ProbeEngine`、`ProbeViewModel`、`ProbeRenderer` |
 | `PRTS/Features/PhotoDescription/` | 短按画面描述与按住语音提问的协调、路由与提示词 | `PhotoDescriptionCoordinator` |
 | `PRTS/Features/LiveCaption/` | 流式字幕采样调度、多击仲裁策略与千问视频请求 | `LiveCaptionSession` |
 | `PRTS/Features/TextReading/` | 独占主摄拍照、多后端文字识别与逐句朗读 | `TextReadingSession` |
@@ -84,7 +84,7 @@ ARSession
 | `probe.analysis` 队列 | 信箱收到新帧 | `drainAnalysis` 运行分析与规划，将候选结果写入录制数据，仅把通过时效检查的结果发布至 `SharedStore` |
 | `probe.mesh` 队列 | ARKit 网格锚点更新 | 经 `MeshInbox` 合并后写入 `SharedStore.meshes`，供分析作为结构先验 |
 | 主线程（每 0.1 s） | `ContentView` 定时器 | 读取快照驱动 `PathHaptics` 振动并每 1 s 写一次录制心跳；随后由 `FeedbackCoordinator` 评估异常告警与语音播报 |
-| 主线程（30 fps） | `MTKView` 绘制回调 | `ProbeRenderer` 读取 `SharedStore` 渲染界面与调试图层 |
+| 主线程（30 fps） | `MTKView` 绘制回调 | `ProbeRenderer` 读取 `SharedStore` 渲染相机画面与可选的扫描网格 |
 
 `LatestMailbox` 仅保留最新一帧，未及处理的旧帧会被丢弃并在 Dev 录制中计数。每次主线程轮询统一评估静音门控条件：画面描述或提问、读文字、设置页、按住停止、低视力模式、使用说明、非活跃状态或音频中断之一成立时，语音和振动同时暂停；流式字幕仅暂停避障语音，方向振动与异常振动继续输出。
 
@@ -102,7 +102,7 @@ ARSession
 
 ### 目标点切换与障碍足迹
 
-同一时刻仅存在一个当前目标点用于渲染、语音和振动：
+同一时刻仅存在一个当前目标点用于语音和振动反馈：
 
 1. 与当前目标点距离小于 1.2 m 时，每 0.25 s 预计算下一段衔接路线。
 2. 距离小于 0.35 m 时复核下一段路线，复核通过则整体切换，否则重新搜索。

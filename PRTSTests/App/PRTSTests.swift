@@ -95,33 +95,36 @@ struct PRTSTests {
             #expect(options.needsDepthImage)
         }
     }
+    @Test func vertexLayoutMatchesTheMetalShader() {
+        let vertex = WorldVertex(V3(2, 3, 4), SIMD4(1, 0, 0, 0.5))
+        #expect(MemoryLayout<WorldVertex>.stride == 32)
+        #expect(MemoryLayout<WorldVertex>.alignment == 16)
+        #expect(MemoryLayout<WorldVertex>.offset(of: \.color) == 16)
+        #expect(vertex.position == SIMD4(2, 3, 4, 1))
+    }
+
     @Test func displayOptionsRemainBackwardCompatible() throws {
         let old = RenderOptions()
         var json = try #require(
             JSONSerialization.jsonObject(with: JSONEncoder().encode(old)) as? [String: Any]
         )
-        for key in [
-            "cameraImageVisible", "geometryOverlaysVisible", "pathVisible",
-        ] { json.removeValue(forKey: key) }
-        // Obsolete developer-only display fields in historical records are ignored.
-        json["legendsVisible"] = true
-        json["showHUD"] = true
+        json.removeValue(forKey: "cameraImageVisible")
+        // Historical records may contain developer-only geometry switches.
+        json["geometryOverlaysVisible"] = false
+        json["pathVisible"] = true
+        json["showSurfaceModel"] = true
         let decoded = try JSONDecoder().decode(
             RenderOptions.self,
             from: JSONSerialization.data(withJSONObject: json)
         )
-        #expect(
-            decoded.showCameraImage && decoded.showOverlays && decoded.showPath
-        )
+        #expect(decoded.showCameraImage)
         var hidden = decoded
         hidden.showCameraImage = false
-        hidden.showOverlays = false
-        hidden.showPath = false
         #expect(
             try JSONDecoder().decode(RenderOptions.self, from: JSONEncoder().encode(hidden))
                 == hidden
         )
-        #expect(hidden.showSurfaceModel == old.showSurfaceModel)
+        #expect(hidden.showMesh == old.showMesh)
     }
     @Test @MainActor func settingsSpeechBuildsLocalizedAnnouncement() {
         let speech = SpeechManager()

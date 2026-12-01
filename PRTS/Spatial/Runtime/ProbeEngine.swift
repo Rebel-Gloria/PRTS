@@ -105,18 +105,14 @@ final class ProbeEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
                 $0.interrupted = false
                 $0.geometryEnabled = false
                 $0.frame = nil
-                $0.frozen = nil
                 $0.result = nil
-                $0.surfaceHistory.reset()
                 $0.waypointSurvey = .init()
                 $0.pathUpdate = .init(reason: "invalidated")
                 $0.diagnosticResult = nil
                 $0.analyzedFrame = nil
                 $0.meshes = [:]
                 $0.monocular = nil
-                $0.frozenMonocular = nil
                 $0.nativePlanes = []
-                $0.nativePlaneFrameID = 0
                 $0.monocularStatus = "等待当前预测及尺度确认"
                 $0.status = "会话启动中；" + capabilities.description
                 $0.captureFPS = 0
@@ -152,18 +148,14 @@ final class ProbeEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
                 $0.interrupted = false
                 $0.geometryEnabled = false
                 $0.frame = nil
-                $0.frozen = nil
                 $0.result = nil
-                $0.surfaceHistory.reset()
                 $0.waypointSurvey = .init()
                 $0.pathUpdate = .init(reason: "invalidated")
                 $0.diagnosticResult = nil
                 $0.analyzedFrame = nil
                 $0.meshes = [:]
                 $0.monocular = nil
-                $0.frozenMonocular = nil
                 $0.nativePlanes = []
-                $0.nativePlaneFrameID = 0
                 $0.monocularStatus = "已停止；无当前预测或尺度"
                 $0.status = reason
             }
@@ -214,8 +206,6 @@ final class ProbeEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
             $0.parameterVersion &+= 1
             $0.result = nil
             $0.monocular = nil
-            $0.frozenMonocular = nil
-            $0.surfaceHistory.reset()
             $0.waypointSurvey = .init()
             $0.pathUpdate = .init(reason: "invalidated")
             $0.geometryEnabled = false
@@ -246,7 +236,6 @@ final class ProbeEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
             if raw >= 3 {
                 $0.result = nil
                 $0.monocular = nil
-                $0.surfaceHistory.reset()
                 $0.waypointSurvey = .init()
                 $0.pathUpdate = .init(reason: "invalidated")
                 $0.geometryEnabled = false
@@ -296,7 +285,6 @@ final class ProbeEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
             if !$0.geometryEnabled {
                 $0.result = nil
                 $0.monocular = nil
-                $0.surfaceHistory.reset()
                 $0.waypointSurvey = .init()
                 $0.pathUpdate = .init(reason: "invalidated")
                 $0.minimumGeometryFrameID = snapshot.id + 1
@@ -551,7 +539,6 @@ final class ProbeEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
                         s.monocular = prediction
                         s.monocularStatus = prediction?.status ?? depthRead.status
                         s.nativePlanes = prediction?.planes ?? MonocularDepthProvider.planes(frame)
-                        s.nativePlaneFrameID = frame.id
                     }
                     s.analysisFPS = s.analysisFPS == 0 ? hz : s.analysisFPS * 0.8 + hz * 0.2
                     // Log all results, but never publish stale, future, or out-of-order results.
@@ -559,7 +546,6 @@ final class ProbeEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
                         result.frameID > (s.result?.frameID ?? 0)
                     {
                         s.result = result
-                        s.surfaceHistory.ingest(result)
                     }
                 }
                 let s = store.read()
@@ -644,7 +630,6 @@ final class ProbeEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
                 store.update {
                     $0.meshes.removeValue(forKey: evicted)
                     $0.result = nil
-                    $0.surfaceHistory.reset()
                     if PRTSRuntimeProfile.routePlanningPolicy == .verified {
                         $0.waypointSurvey = .init()
                         $0.pathUpdate = .init(reason: "invalidated")
@@ -714,16 +699,13 @@ final class ProbeEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
             $0.interrupted = true
             $0.geometryEnabled = false
             $0.frame = nil
-            $0.frozen = nil
             $0.result = nil
-            $0.surfaceHistory.reset()
             $0.waypointSurvey = .init()
             $0.pathUpdate = .init(reason: "session_interrupted")
             $0.diagnosticResult = nil
             $0.analyzedFrame = nil
             $0.meshes = [:]
             $0.monocular = nil
-            $0.frozenMonocular = nil
             $0.nativePlanes = []
             $0.minimumGeometryFrameID = frameID + 1
             $0.minimumGuidanceFrameID = frameID + 1
