@@ -10,8 +10,9 @@ import SwiftUI
 @MainActor
 final class ProbeViewModel: ObservableObject {
     let engine: ProbeEngine
-    @Published var snapshot = SharedSnapshot()
-    @Published var options = RenderOptions() {
+    // CameraManager reads this synchronously after poll. Settings observes only presentation changes.
+    private(set) var snapshot = SharedSnapshot()
+    @Published private(set) var options = RenderOptions() {
         didSet { engine.updateOptions(options) }
     }
     /// Settings → Display → Scan mesh, the one picture option release builds offer.
@@ -27,16 +28,18 @@ final class ProbeViewModel: ObservableObject {
     }
     var supportsScanMesh: Bool { engine.capabilities.meshClassification }
     let parameters = ProbeParameters()
-    @Published var recordingStatus = ""
+    #if PRTS_DEV
+    @Published private(set) var recordingStatus = ""
     @Published var clearingRecordings = false
-    var feedbackSuspended = false
-    private var ongoingHapticGoal: UInt64?
-    private var lastMutedHapticObservation: UInt64?
-    private let feedback: any SpatialFeedback
-    @Published var permissionMessage: String?
-    @Published var requestingPermission = false
-    @Published var exporting = false
+    @Published private(set) var exporting = false
     @Published var exportURL: URL?
+    #endif
+    private(set) var feedbackSuspended = true
+    private var ongoingHapticGoal: UInt64?
+    private var lastMutedHapticObservation: UInt64 = 0
+    private let feedback: any SpatialFeedback
+    var permissionMessage: String?
+    var requestingPermission = false
     @Published var errorMessage: String?
     private var lastThermal = -1
     private var lastHeartbeat: Double = 0
@@ -69,7 +72,7 @@ final class ProbeViewModel: ObservableObject {
         if phase != .active {
             let snapshot = engine.store.read()
             lastMutedHapticObservation = max(
-                lastMutedHapticObservation ?? 0,
+                lastMutedHapticObservation,
                 snapshot.latestFeedbackFrameID
             )
             ongoingHapticGoal = nil
@@ -87,7 +90,7 @@ final class ProbeViewModel: ObservableObject {
                 }
             }
         } else if phase == .active {
-            poll()
+            poll(suspendFeedback: feedbackSuspended)
         }
     }
     private func endBackgroundFlush() {
@@ -96,11 +99,11 @@ final class ProbeViewModel: ObservableObject {
             backgroundTask = .invalid
         }
     }
+    #if PRTS_DEV
     func exportRecordings() {
         guard !exporting, exportURL == nil, !clearingRecordings else { return }
         errorMessage = nil
         exporting = true
-        #if PRTS_DEV
         DevInteractionRecording.flush { [weak self] in
             RecordingStore.shared.export { [weak self] result in
                 Task { @MainActor [weak self] in
@@ -117,11 +120,8 @@ final class ProbeViewModel: ObservableObject {
                 }
             }
         }
-        #else
-        exporting = false
-        #endif
     }
-    #if PRTS_DEV
+
     func finishSharing(_ url: URL) {
         guard url == exportURL else { return }
         do {
@@ -134,14 +134,15 @@ final class ProbeViewModel: ObservableObject {
     #endif
 
     var capabilities: DeviceCapabilities { engine.capabilities }
-    func poll() {
+    func poll(suspendFeedback: Bool = false) {
         #if PRTS_DEV
         let recording = RecordingStore.shared.status()
-        recordingStatus =
+        let status =
             recording.error
             ?? (recording.droppedTotal > 0
                 ? AppLocalization.interfaceString("recording.status.gaps")
                 : AppLocalization.interfaceString("recording.status.active"))
+        if status != recordingStatus { recordingStatus = status }
         #endif
         let thermal = ProcessInfo.processInfo.thermalState
         if thermal.rawValue != lastThermal {
@@ -167,10 +168,16 @@ final class ProbeViewModel: ObservableObject {
         default: orientation = .portrait
         }
         engine.store.update { $0.orientation = orientation }
-        let next = engine.store.read()
+        var next = engine.store.read()
         if next.epoch != snapshot.epoch || next.parameterVersion != snapshot.parameterVersion {
-            lastMutedHapticObservation = nil
+            lastMutedHapticObservation = 0
             ongoingHapticGoal = nil
+        } else {
+            next.feedbackPausedThrough = snapshot.feedbackPausedThrough
+        }
+        feedbackSuspended = suspendFeedback || !next.running
+        if feedbackSuspended {
+            next.feedbackPausedThrough = max(next.feedbackPausedThrough, next.latestFeedbackFrameID)
         }
         snapshot = next
         let now = ProcessInfo.processInfo.systemUptime
@@ -178,17 +185,15 @@ final class ProbeViewModel: ObservableObject {
         let goal = update.goal?.id
         let evidence = snapshot.feedbackEvidence(now: now)
         let groundMissing = evidence == .unmapped || evidence == .fullFieldObstacle
-        if feedbackSuspended || !snapshot.pathOptions.haptics || groundMissing {
+        if !snapshot.pathOptions.haptics || groundMissing {
             lastMutedHapticObservation = max(
-                lastMutedHapticObservation ?? 0,
+                lastMutedHapticObservation,
                 snapshot.latestFeedbackFrameID
             )
         }
         // A new camera pose can still carry the last pre-pause measurement, even within 250 ms.
-        let measuredSinceMute =
-            lastMutedHapticObservation.map {
-                (update.continuity?.frameID ?? 0) > $0
-            } ?? true
+        let mutedThrough = max(snapshot.feedbackPausedThrough, lastMutedHapticObservation)
+        let measuredSinceMute = (update.continuity?.frameID ?? 0) > mutedThrough
         // Only a continuously eligible segment may use historical evidence for vibration.
         let wouldRestart = goal != nil && goal != ongoingHapticGoal
         let suspended =
@@ -215,7 +220,7 @@ final class ProbeViewModel: ObservableObject {
             )
         }
     }
-    func start(allowed: Bool, isActive: Bool) async {
+    func start(allowed: Bool, isActive: Bool, shouldStart: @escaping @Sendable () -> Bool) async {
         engine.diagnostics.event(
             "camera_permission_result",
             details: allowed ? "authorized" : "denied_or_restricted",
@@ -226,7 +231,7 @@ final class ProbeViewModel: ObservableObject {
             engine.updateParameters(parameters)
             engine.updateOptions(options)
             await withCheckedContinuation { done in
-                engine.start(device: deviceMetadata) { done.resume() }
+                engine.start(device: deviceMetadata, shouldStart: shouldStart) { done.resume() }
             }
         } else if allowed {
             permissionMessage = "camera.permission.grantedInactive"

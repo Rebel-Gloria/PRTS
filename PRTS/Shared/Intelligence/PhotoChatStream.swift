@@ -47,16 +47,26 @@ nonisolated struct PhotoChatStream {
         guard let choices = object["choices"] as? [[String: Any]] else {
             throw PhotoChatError.malformedStream
         }
-        for choice in choices where (choice["index"] as? Int ?? 0) == 0 {
-            if let delta = choice["delta"] as? [String: Any], let text = delta["content"] as? String
-            {
-                answer += text
-                guard answer.utf8.count <= 65_536 else { throw PhotoChatError.responseTooLarge }
-            }
-            if let reason = choice["finish_reason"] as? String, !reason.isEmpty {
-                if reason == "length" { throw PhotoChatError.answerTooLong }
-                if reason == "content_filter" { throw PhotoChatError.incompleteStream }
-                finishedChoice = true
+        // Some services omit indices. Only the first entry can stand in for choice zero.
+        let primary = try choices.first { choice in
+            guard let value = choice["index"] else { return false }
+            // An invalid index can hide a truncation marker before [DONE].
+            guard let index = value as? Int, index >= 0,
+                CFGetTypeID(value as CFTypeRef) != CFBooleanGetTypeID()
+            else { throw PhotoChatError.malformedStream }
+            return index == 0
+        }
+        let unindexed = choices.first.flatMap { $0["index"] == nil ? $0 : nil }
+        guard let choice = primary ?? unindexed else { return }
+        if let delta = choice["delta"] as? [String: Any], let text = delta["content"] as? String {
+            answer += text
+            guard answer.utf8.count <= 65_536 else { throw PhotoChatError.responseTooLarge }
+        }
+        if let reason = choice["finish_reason"] as? String, !reason.isEmpty {
+            switch reason {
+            case "length": throw PhotoChatError.answerTooLong
+            case "content_filter", "error": throw PhotoChatError.incompleteStream
+            default: finishedChoice = true
             }
         }
     }

@@ -22,9 +22,9 @@ if [[ ${DEVICE_ONLY:-0} != 1 ]]; then
 fi
 
 mkdir -p "$work"
-[[ -d $src/.git ]] || git clone -q --filter=blob:none https://github.com/ggml-org/llama.cpp.git $src
-git -C $src cat-file -e $llama_commit 2> /dev/null || git -C $src fetch -q origin
-git -C $src checkout -q $llama_commit
+[[ -d $src/.git ]] || git clone -q --filter=blob:none https://github.com/ggml-org/llama.cpp.git "$src"
+git -C "$src" cat-file -e $llama_commit 2> /dev/null || git -C "$src" fetch -q origin
+git -C "$src" checkout -q $llama_commit
 
 build() {
     local sdk=$1 target=$2 src=$3 dir=$4 metal=$5
@@ -81,9 +81,9 @@ if [[ ${DEVICE_ONLY:-0} != 1 ]]; then
         "-DCMAKE_C_FLAGS=$flag" "-DCMAKE_CXX_FLAGS=$flag"
 fi
 
-rm -rf $work/include $here/PRTSLocalVLM.xcframework
-mkdir -p $work/include
-cp $here/csrc/prts_local_vlm.h $here/csrc/module.modulemap $work/include/
+rm -rf "$work/include" "$here/PRTSLocalVLM.xcframework"
+mkdir -p "$work/include"
+cp "$here/csrc/prts_local_vlm.h" "$here/csrc/module.modulemap" "$work/include/"
 libraries=(-library "$work/iphoneos/libPRTSLocalVLM.a" -headers "$work/include")
 if [[ ${DEVICE_ONLY:-0} != 1 ]]; then
     libraries+=(-library "$sim_dir/libPRTSLocalVLM.a" -headers "$work/include")
@@ -95,16 +95,16 @@ cp "$src/LICENSE" "$here/PRTSLocalVLM.xcframework/LICENSE.llama.cpp"
 # Official files from openbmb/MiniCPM-V-4.7-1B-gguf; hashes are the LFS SHA-256 on Hugging Face.
 models=$root/models/MiniCPM-V-4.7-1B
 model_revision=e81247fa2eac0d99e43aeac55da199221959af15
-mkdir -p $models
+mkdir -p "$models"
 fetch() {
     local name=$1 sha=$2 file=$models/$1
-    if [[ ! -f $file || $(shasum -a 256 $file | cut -d' ' -f1) != $sha ]]; then
-        curl -fL --retry 3 -C - -o $file.part https://huggingface.co/openbmb/MiniCPM-V-4.7-1B-gguf/resolve/$model_revision/$name
-        [[ $(shasum -a 256 $file.part | cut -d' ' -f1) == $sha ]] || {
+    if [[ ! -f $file || $(shasum -a 256 "$file" | cut -d' ' -f1) != $sha ]]; then
+        curl -fL --retry 3 -C - -o "$file.part" "https://huggingface.co/openbmb/MiniCPM-V-4.7-1B-gguf/resolve/$model_revision/$name"
+        [[ $(shasum -a 256 "$file.part" | cut -d' ' -f1) == $sha ]] || {
             echo "SHA-256 mismatch: $name" >&2
             exit 1
         }
-        mv $file.part $file
+        mv "$file.part" "$file"
     fi
 }
 while read -r sha name; do

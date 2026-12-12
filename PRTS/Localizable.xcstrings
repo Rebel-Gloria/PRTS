@@ -2404,13 +2404,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Turning this off prevents new cloud operations, while operations in progress continue. On-device questions require on-device speech recognition. Speech recognition for cloud questions may use Apple services."
+            "value" : "Turning this off prevents new cloud operations and stops active live captions, without affecting on-device features. On-device questions require on-device speech recognition. Speech recognition for cloud questions may use Apple services."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "关闭后不会发起新的云端操作，进行中的操作会继续。本机提问需使用本机语音识别，云端提问的语音识别可能使用 Apple 服务。"
+            "value" : "关闭后不会发起新的云端操作，已开启的流式字幕也会停止，本机功能不受影响。本机提问需使用本机语音识别，云端提问的语音识别可能使用 Apple 服务。"
           }
         }
       }

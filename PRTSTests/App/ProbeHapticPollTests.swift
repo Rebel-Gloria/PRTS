@@ -230,7 +230,7 @@ private final class WaypointPollFixture {
         )
         model.engine.store.update { $0.frame = frame }
         let start = feedback.events.endIndex
-        (action ?? model.poll)()
+        (action ?? { self.model.poll() })()
         if let measurement {
             let snapshot = model.snapshot
             let current = try XCTUnwrap(snapshot.pathUpdate.continuity, file: file, line: line)
@@ -272,6 +272,90 @@ private final class WaypointPollFixture {
 }
 
 final class ProbeHapticPollTests: XCTestCase {
+    @MainActor func testExpiredFloorCannotSilenceCurrentFullFieldDepth() throws {
+        let fixture = try WaypointPollFixture()
+        try fixture.publish(goal: 1, observation: 1)
+        fixture.observeWithoutNewRoute(.fullFieldObstacle)
+        try fixture.expectTick(goal: 1, suspended: true)
+        var snapshot = fixture.model.snapshot
+        snapshot.pathUpdate = .init(reason: "full_field_obstacle")
+        let time = try XCTUnwrap(snapshot.result).timestamp
+        var diagnostics = AnalysisDiagnostics()
+        diagnostics.groundReferenceMode = "retained_world_reference"
+        diagnostics.groundReference = GroundReference(
+            plane: GroundPlane(normal: V3(0, 1, 0), offset: 0),
+            observedAt: time - 1.98,
+            frameID: 1,
+            epoch: snapshot.epoch,
+            parameterVersion: snapshot.parameterVersion,
+            cameraPosition: V3(0, 1.4, 0)
+        )
+        snapshot.result?.diagnostics = diagnostics
+        let speech = TestPerceptionSpeech()
+        let now = try XCTUnwrap(snapshot.frame).frame.timestamp + 0.05
+        XCTAssertNil(snapshot.activeGeometryResult(now: now))
+        XCTAssertNil(snapshot.pathHeading(now: now))
+        FeedbackCoordinator().update(snapshot, output: .full, speech: speech, now: now) {
+            XCTFail("Full-field depth alone cannot trigger a direction or loss alert")
+        }
+        XCTAssertEqual(speech.messages, ["障碍很近"])
+    }
+
+    @MainActor func testMutedCameraPollBetweenSpeechPollsCannotReplayGuidance() throws {
+        for close in [false, true] {
+            let fixture = try WaypointPollFixture()
+            let speech = TestPerceptionSpeech()
+            let coordinator = FeedbackCoordinator()
+            let model = fixture.model
+            try fixture.publish(goal: 1, observation: 1)
+            try fixture.expectTick(goal: 1, suspended: true) { model.poll(suspendFeedback: true) }
+            coordinator.update(model.snapshot, output: .settings, speech: speech) {}
+
+            // The home screen refreshes the camera before speech resumes on its next tick.
+            try fixture.publish(goal: 2, observation: 3)
+            if close { fixture.observeWithoutNewRoute(.fullFieldObstacle) }
+            try fixture.expectTick(goal: 2, suspended: true) { model.poll(suspendFeedback: true) }
+            let muted = model.snapshot.latestFeedbackFrameID
+            try fixture.expectTick(goal: 2, suspended: true)
+            XCTAssertEqual(model.snapshot.latestFeedbackFrameID, muted)
+            coordinator.update(model.snapshot, output: .full, speech: speech) {}
+            XCTAssertTrue(speech.messages.isEmpty)
+
+            if close {
+                fixture.observeWithoutNewRoute(.fullFieldObstacle)
+            } else {
+                try fixture.publish(goal: 2, observation: 8)
+            }
+            try fixture.expectTick(goal: 2, suspended: close)
+            coordinator.update(model.snapshot, output: .full, speech: speech) {}
+            XCTAssertEqual(speech.messages, [close ? "障碍很近" : "有障碍，向右"])
+        }
+    }
+
+    @MainActor func testCaptionMuteDiscardsOldSpeechButAllowsNewMeasurements() throws {
+        let fixture = try WaypointPollFixture()
+        let speech = TestPerceptionSpeech()
+        let coordinator = FeedbackCoordinator()
+        try fixture.publish(goal: 1, observation: 1)
+        try fixture.expectTick(goal: 1, suspended: false)
+        func observeObstacle() throws {
+            fixture.observeWithoutNewRoute(.fullFieldObstacle)
+            try fixture.expectTick(goal: 1, suspended: true)
+        }
+        func poll(_ output: GuidanceOutput) {
+            coordinator.update(fixture.model.snapshot, output: output, speech: speech) {
+                XCTFail("A close obstacle must not trigger a loss alert")
+            }
+        }
+        try observeObstacle()
+        poll(.hapticsOnly)
+        poll(.full)
+        XCTAssertEqual(speech.messages, [])
+        try observeObstacle()
+        poll(.full)
+        XCTAssertEqual(speech.messages, ["障碍很近"])
+    }
+
     @MainActor func testMonocularRouteRemainsVisualOnlyAfterGeometryExpiresOrDisappears() throws {
         let fixture = try WaypointPollFixture(hasNativeDepth: false)
         try fixture.publish(goal: 1, observation: 1, age: 2)
@@ -357,9 +441,9 @@ final class ProbeHapticPollTests: XCTestCase {
         try fixture.expectTick(goal: 1, suspended: false)
 
         // No scene change here: the suspended poll alone must end continuity.
-        fixture.model.feedbackSuspended = true
-        try fixture.expectTick(goal: 1, suspended: true)
-        fixture.model.feedbackSuspended = false
+        try fixture.expectTick(goal: 1, suspended: true) {
+            fixture.model.poll(suspendFeedback: true)
+        }
         fixture.markObstacleRetained()
         try fixture.expectTick(goal: 1, suspended: true)
         try fixture.expectTick(goal: 1, suspended: true)
@@ -386,9 +470,9 @@ final class ProbeHapticPollTests: XCTestCase {
         try fixture.expectTick(goal: 1, suspended: false)
 
         let beforePause = try XCTUnwrap(fixture.model.snapshot.pathUpdate.continuity)
-        fixture.model.feedbackSuspended = true
-        try fixture.expectTick(goal: 1, suspended: true)
-        fixture.model.feedbackSuspended = false
+        try fixture.expectTick(goal: 1, suspended: true) {
+            fixture.model.poll(suspendFeedback: true)
+        }
         try fixture.expectTick(goal: 1, suspended: true, replayOf: beforePause)
         try fixture.publish(goal: 1, observation: 3)
         try fixture.expectTick(goal: 1, suspended: false)

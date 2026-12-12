@@ -5,6 +5,17 @@ import Testing
 @testable import LocalVLM
 
 struct LocalVLMCancellationTests {
+    @Test func cancelledDescriptionDoesNotTryToLoadMissingWeights() async {
+        let missing = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+        let model = LocalVLM(model: missing, mmproj: missing)
+        let task = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await model.describe(jpeg: Data([1]), prompt: "test", system: "")
+        }
+        await #expect(throws: CancellationError.self) { try await task.value }
+    }
+
     @Test func cancellationBeforeQueueStartsReachesNativeFlag() async throws {
         let queue = DispatchQueue(label: "test.localVLM.queued")
         queue.suspend()

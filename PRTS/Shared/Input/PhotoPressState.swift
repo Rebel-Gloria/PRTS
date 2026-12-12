@@ -1,34 +1,85 @@
 import Foundation
 
-/// Gesture policy with an injected monotonic time; timers are only wakeups.
-/// Exactly 0.5 seconds belongs to long press, including a delayed timer callback.
+nonisolated enum PhotoAction: Equatable {
+    case shortCapture, startRecording, stopRecording
+}
+
+/// A press can become a question, a tap in a sequence, or an immediate stop for captions.
+/// Taps are timed from consecutive downs. The third release confirms the sequence.
 nonisolated struct PhotoPressState {
-    enum Action: Equatable { case none, shortCapture, startRecording, stopRecording }
-    private var beganAt: TimeInterval?
-    private var recording = false
-
-    mutating func begin(at time: TimeInterval) {
-        guard beganAt == nil else { return }
-        beganAt = time
-        recording = false
+    enum Action: Equatable {
+        case photo(PhotoAction)
+        case startCaptions, stopCaptions
     }
 
-    mutating func advance(to time: TimeInterval) -> Action {
-        guard let beganAt, !recording, time - beganAt >= 0.5 else { return .none }
-        recording = true
-        return .startRecording
+    private enum Phase {
+        case idle
+        case pressed(since: TimeInterval)
+        case waiting(until: TimeInterval)
+        case recording
     }
 
-    mutating func release(at time: TimeInterval) -> [Action] {
-        guard let beganAt else { return [] }
-        defer { cancel() }
-        if recording { return [.stopRecording] }
-        if time - beganAt >= 0.5 { return [.startRecording, .stopRecording] }
-        return [.shortCapture]
+    private var phase = Phase.idle
+    private var taps = 0
+    private static let hold: TimeInterval = 0.5
+    private static let interval: TimeInterval = 0.35
+
+    var deadline: TimeInterval? {
+        switch phase {
+        case .pressed(let start): start + Self.hold
+        case .waiting(let end): end.nextUp
+        case .idle, .recording: nil
+        }
     }
 
-    mutating func cancel() {
-        beganAt = nil
-        recording = false
+    mutating func down(at time: TimeInterval, running: Bool) -> [Action] {
+        if running {
+            cancel()
+            return [.stopCaptions]
+        }
+        let actions = advance(to: time)
+        switch phase {
+        case .idle, .waiting: phase = .pressed(since: time)
+        case .pressed, .recording: break
+        }
+        return actions
     }
+
+    mutating func advance(to time: TimeInterval) -> [Action] {
+        switch phase {
+        case .pressed(let start) where time - start >= Self.hold:
+            phase = .recording
+            return [.photo(.startRecording)]
+        case .waiting(let end) where time > end:
+            cancel()
+            return [.photo(.shortCapture)]
+        default: return []
+        }
+    }
+
+    mutating func up(at time: TimeInterval) -> [Action] {
+        switch phase {
+        case .pressed(let start):
+            if time - start >= Self.hold {
+                // The finger can lift before a delayed timer delivers the start.
+                cancel()
+                return [.photo(.startRecording), .photo(.stopRecording)]
+            }
+            taps += 1
+            if taps == 3 {
+                cancel()
+                return [.startCaptions]
+            }
+            phase = .waiting(until: start + Self.interval)
+            return advance(to: time)
+        case .recording:
+            cancel()
+            return [.photo(.stopRecording)]
+        case .idle, .waiting:
+            cancel()
+            return []
+        }
+    }
+
+    mutating func cancel() { self = Self() }
 }

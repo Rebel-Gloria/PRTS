@@ -271,6 +271,38 @@ final class GroundFeedbackEvidenceTests: XCTestCase {
         XCTAssertEqual(serialPublication.goal?.id, published.goal?.id)
     }
 
+    func testCurrentNearWallOutlivesTheFloorButNotItsOwnMeasurement() {
+        let analyzer = SpatialAnalyzer()
+        for id in 1...3 { _ = analyze(floorFrame(id), analyzer, priors: [floorPrior]) }
+        var frame = wall(0.25, width: 160, height: 120)
+        frame.frameID = 4
+        frame.timestamp = 3.28  // Last confirmed floor at 1.30, expires 20 ms after this frame.
+        let near = analyze(frame, analyzer)
+        XCTAssertEqual(near.groundFeedbackEvidence, .fullFieldObstacle)
+        XCTAssertEqual(near.diagnostics?.groundReferenceMode, "retained_world_reference")
+
+        var gate = ResultPresentationGate()
+        gate.enabled = true
+        gate.trackingNormal = true
+        gate.epoch = frame.epoch
+        gate.parameterVersion = near.parameterVersion
+        gate.frameID = frame.frameID
+        gate.frameTimestamp = frame.timestamp
+        XCTAssertTrue(gate.allowsGeometry(near, now: 3.29))
+        XCTAssertEqual(gate.geometryBlockReason(near, now: 3.33), "ground_reference_expired")
+        XCTAssertFalse(gate.allowsGuidance(near, now: 3.33))
+        XCTAssertTrue(gate.allowsMeasurement(near, now: 3.33))
+
+        var mapped = near
+        mapped.groundFeedbackEvidence = .mapped
+        XCTAssertFalse(gate.allowsMeasurement(mapped, now: 3.33))
+        gate.trackingNormal = false
+        XCTAssertFalse(gate.allowsMeasurement(near, now: 3.33))
+        gate.trackingNormal = true
+        gate.frameTimestamp = 3.54
+        XCTAssertFalse(gate.allowsMeasurement(near, now: 3.54))
+    }
+
     func testNativeGroundConfirmationRetainedReferenceAndMissingFrame() {
         let analyzer = SpatialAnalyzer()
         for id in 1...3 {

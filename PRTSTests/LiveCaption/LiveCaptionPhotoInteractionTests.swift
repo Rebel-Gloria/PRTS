@@ -25,7 +25,7 @@ private final class CaptionPhotoRecognizer: PhotoRecognizing {
 private final class CaptionPhotoFixture {
     var time: TimeInterval = 0
     var captures = 0
-    var state = LiveCaptionPressState()
+    var state = PhotoPressState()
     let audio = CaptionPhotoTestAnswerAudio()
     let recognizer = CaptionPhotoRecognizer()
     lazy var photo: PhotoDescriptionCoordinator = {
@@ -50,7 +50,7 @@ private final class CaptionPhotoFixture {
         )
     }()
 
-    func perform(_ actions: [LiveCaptionPressState.Action]) {
+    func perform(_ actions: [PhotoPressState.Action]) {
         for action in actions {
             switch action {
             case .photo(let action):
@@ -64,7 +64,7 @@ private final class CaptionPhotoFixture {
                 ) {
                     state.cancel()
                 }
-            case .start, .stop: photo.cancel()
+            case .startCaptions, .stopCaptions: photo.cancel()
             }
         }
     }

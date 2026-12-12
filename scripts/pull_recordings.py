@@ -11,12 +11,26 @@ from pathlib import Path
 
 def pack(source, output):
     """Use ZIP64 for long sessions; retain originals and relative file names."""
-    with zipfile.ZipFile(output, "x", compression=zipfile.ZIP_STORED, allowZip64=True) as archive:
-        for path in sorted(source.rglob("*")):
-            if path.is_symlink():
-                raise ValueError("Recording exports must not contain symbolic links")
-            if path.is_file():
-                archive.write(path, path.relative_to(source).as_posix())
+    if not source.is_dir():
+        raise NotADirectoryError(source)
+    # Only clean up a file we created. A failed export must not look like a complete ZIP.
+    output = Path(output)
+    stream = output.open("xb")
+    try:
+        with (
+            stream,
+            zipfile.ZipFile(
+                stream, "w", compression=zipfile.ZIP_STORED, allowZip64=True
+            ) as archive,
+        ):
+            for path in sorted(source.rglob("*")):
+                if path.is_symlink():
+                    raise ValueError("Recording exports must not contain symbolic links")
+                if path.is_file():
+                    archive.write(path, path.relative_to(source).as_posix())
+    except BaseException:
+        output.unlink(missing_ok=True)
+        raise
 
 
 def main():

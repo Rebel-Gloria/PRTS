@@ -9,7 +9,9 @@ import tempfile
 import zipfile
 from pathlib import Path, PurePosixPath
 
-from read_diag import VIDEO_NAME, attachment, depth_frame, records
+from read_attachments import attachment
+from read_diag import FRAME_READERS, VIDEO_NAME, records, verified_frame
+from read_diag import sensor_frame as sensor_frame
 
 
 def extract(archive_path, output):
@@ -30,50 +32,6 @@ def extract(archive_path, output):
                 raise ValueError("Unsafe or duplicate ZIP member: " + item.filename)
             seen.add(item.filename)
         archive.extractall(output)
-
-
-def sensor_frame(raw):
-    if len(raw) < 4:
-        raise ValueError("Missing sensor header")
-    length = struct.unpack_from("<I", raw)[0]
-    if not 0 < length <= len(raw) - 4:
-        raise ValueError("Invalid sensor header length")
-    header = json.loads(raw[4 : 4 + length])
-    if (
-        not isinstance(header, dict)
-        or header.get("kind") != "sensor_frame"
-        or header.get("schemaVersion") != 1
-    ):
-        raise ValueError("Unsupported sensor packet")
-    payload = memoryview(raw)[4 + length :]
-    end = 0
-    names = set()
-    for section in header["sections"]:
-        name, offset, size = (section[k] for k in ("name", "offset", "bytes"))
-        width, height = section["width"], section["height"]
-        if not all(
-            isinstance(x, int) and not isinstance(x, bool) for x in (offset, size, width, height)
-        ):
-            raise ValueError("Invalid sensor dimensions")
-        if name in names or offset != end or size < 0 or offset + size > len(payload):
-            raise ValueError("Invalid sensor section")
-        if width < 0 or height < 0:
-            raise ValueError("Negative sensor dimensions")
-        if name == "feature_points":
-            expected = header["featureCount"] * 20
-        elif name in ("depth", "smoothed_depth"):
-            expected = width * height * 4
-        elif name in ("confidence", "smoothed_confidence"):
-            expected = width * height
-        else:
-            raise ValueError("Unknown sensor section")
-        if size != expected:
-            raise ValueError("Sensor dimensions do not match payload")
-        names.add(name)
-        end += size
-    if end != len(payload):
-        raise ValueError("Trailing sensor bytes")
-    return header, payload
 
 
 def audio_packets(raw):
@@ -153,14 +111,12 @@ def validate(directory):
                     ):
                         raise ValueError("Missing sensor frame attachment")
                     raw = attachment(run, record["attachment"]) if "attachment" in record else None
-                    if path.name == "capture.jsonl":
-                        sensor_frame(raw)
-                    if path.name == "analysis.jsonl" and raw is not None:
-                        depth_frame(raw)
-                    if record["payload"].get("kind") == "microphone_audio" and raw is not None:
+                    payload = record["payload"]
+                    if raw is not None and path.stem in FRAME_READERS:
+                        verified_frame(path.stem, raw, payload, legacy=legacy)
+                    if payload.get("kind") == "microphone_audio" and raw is not None:
                         audio_packets(raw)
                     if path.name == "video.jsonl":
-                        payload = record["payload"]
                         name = payload["file"]
                         if not re.fullmatch(VIDEO_NAME, name):
                             raise ValueError("Invalid video path")
@@ -170,7 +126,13 @@ def validate(directory):
                             raise ValueError("Invalid video dimensions/timestamp")
                         video_files.add(name)
                 except (ValueError, KeyError, OSError, TypeError, AttributeError) as error:
-                    issues.append({"file": str(path.relative_to(directory)), "error": str(error)})
+                    issues.append(
+                        dict(
+                            file=str(path.relative_to(directory)),
+                            sequence=sequence,
+                            error=str(error),
+                        )
+                    )
         if strict:
             for stream in set(actual_counts) | set(expected_counts):
                 expected = expected_counts.get(stream, 0)

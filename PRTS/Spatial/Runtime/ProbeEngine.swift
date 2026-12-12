@@ -64,10 +64,15 @@ final class ProbeEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
             epoch: 0
         )
     }
-    func start(device: [String: String], completion: @escaping @Sendable () -> Void = {}) {
+    func start(
+        device: [String: String],
+        shouldStart: @escaping @Sendable () -> Bool,
+        completion: @escaping @Sendable () -> Void = {}
+    ) {
         sessionQueue.async { [self] in
             defer { completion() }
-            guard !store.read().running else { return }
+            let s = store.read()
+            guard !s.running else { return }
             guard capabilities.world else {
                 store.update { $0.status = "缺少世界追踪；模拟器仅验证界面，不能验收 LiDAR" }
                 diagnostics.event(
@@ -77,15 +82,6 @@ final class ProbeEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
                 )
                 return
             }
-            epoch &+= 1
-            frameID = 0
-            lastSubmitted = 0
-            lastFrameTime = 0
-            captureFPS = 0
-            directionGate.reset()
-            mailbox.discardPending(resetDropCount: true)
-            meshInbox.clear()
-            let s = store.read()
             let config = ARWorldTrackingConfiguration()
             config.worldAlignment = .gravity
             if s.usesMonocular { config.planeDetection = [.horizontal, .vertical] }
@@ -96,6 +92,15 @@ final class ProbeEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
             if !s.usesMonocular && capabilities.meshClassification {
                 config.sceneReconstruction = .meshWithClassification
             }
+            guard shouldStart() else { return }
+            epoch &+= 1
+            frameID = 0
+            lastSubmitted = 0
+            lastFrameTime = 0
+            captureFPS = 0
+            directionGate.reset()
+            mailbox.discardPending(resetDropCount: true)
+            meshInbox.clear()
             store.update {
                 $0.minimumGeometryFrameID = 0
                 $0.minimumGuidanceFrameID = 0
@@ -542,7 +547,7 @@ final class ProbeEngine: NSObject, ARSessionDelegate, @unchecked Sendable {
                     }
                     s.analysisFPS = s.analysisFPS == 0 ? hz : s.analysisFPS * 0.8 + hz * 0.2
                     // Log all results, but never publish stale, future, or out-of-order results.
-                    if s.presentationGate.allowsGeometry(result, now: now),
+                    if s.presentationGate.allowsMeasurement(result, now: now),
                         result.frameID > (s.result?.frameID ?? 0)
                     {
                         s.result = result

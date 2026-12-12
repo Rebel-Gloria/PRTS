@@ -40,10 +40,7 @@ nonisolated enum PhotoChatProtocol {
         thinking: Bool,
         maxTokens: Int?
     ) throws -> URLRequest {
-        let credential = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !credential.isEmpty, !credential.contains("\r"), !credential.contains("\n") else {
-            throw PhotoChatError.missingKey
-        }
+        let credential = try PhotoCredential.validated(key)
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw PhotoChatError.emptyInput
         }

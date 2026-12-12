@@ -18,7 +18,7 @@ PRTS uses your iPhone camera to detect obstacles ahead, describe your surroundin
 
 ## Settings
 
-- **Intelligence**: Choose On device or an online service for Describe scene, Ask a question, and Read text. Read text also offers Apple Vision and falls back to on-device reading when an online service isn't available; Live captions always use Qwen. Online services require Allow cloud processing and a saved API key. Turning off Allow cloud processing blocks new cloud operations, while active requests and live captions continue. With On device, photos and speech stay on your iPhone; cloud questions may also use Apple's speech service.
+- **Intelligence**: Choose On device or an online service for Describe scene, Ask a question, and Read text. Read text also offers Apple Vision and falls back to on-device reading when an online service isn't available; Live captions always use Qwen. Online services require Allow cloud processing and a saved API key. Turning off Allow cloud processing blocks new cloud operations and stops active live captions, without affecting on-device features. With On device, photos and speech stay on your iPhone; cloud questions may also use Apple's speech service.
 - **Interaction**: Turn Low vision mode, Tap to stop, Three-finger text reading, or No camera preview on or off; models with LiDAR also offer Show scan mesh. Low vision mode keeps the camera view and smart features active while pausing depth sensing and guidance cues.
 - **Language and Speech**: Turn Voice announcements on or off, adjust Speech rate, or turn off Follow system language to choose a Speech language. Turning off Voice announcements silences status and guidance speech, while descriptions, answers, live captions, and text you request are still read aloud.
 

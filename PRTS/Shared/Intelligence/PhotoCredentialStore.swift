@@ -1,6 +1,17 @@
 import Foundation
 import Security
 
+nonisolated enum PhotoCredential {
+    static func validated(_ key: String) throws -> String {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        // CRLF is one Swift Character. Check the individual header bytes instead.
+        guard !trimmed.isEmpty, !trimmed.utf8.contains(where: { $0 == 13 || $0 == 10 }) else {
+            throw PhotoChatError.missingKey
+        }
+        return trimmed
+    }
+}
+
 /// Device-only secret storage. Neither UserDefaults nor DIAG receives credentials.
 nonisolated enum PhotoCredentialStore {
     private static let service = "com.jingxuan.PRTS.photo-description"
@@ -26,10 +37,7 @@ nonisolated enum PhotoCredentialStore {
     }
 
     static func save(_ key: String, account: String = "api-key") throws {
-        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !trimmed.contains("\n"), !trimmed.contains("\r") else {
-            throw PhotoChatError.missingKey
-        }
+        let trimmed = try PhotoCredential.validated(key)
         let values: [String: Any] = [
             kSecValueData as String: Data(trimmed.utf8),
             kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,

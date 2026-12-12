@@ -1,8 +1,7 @@
 import Combine
 import Foundation
 
-/// Coordinates photo-button multi-press arbitration, sampling, requests and speech; ordinary
-/// photo-button events also pass through this session first.
+/// Owns sampling, requests and speech for a live caption session.
 @MainActor
 final class LiveCaptionSession: ObservableObject {
     @Published private(set) var isRunning = false
@@ -12,8 +11,6 @@ final class LiveCaptionSession: ObservableObject {
 
     var localized: (String) -> String = { String(localized: String.LocalizationValue($0)) }
 
-    private var press = LiveCaptionPressState()
-    private var pressTimer: Task<Void, Never>?
     private let audio: any AnswerAudio
     private let services: LiveCaptionServices
     private let credential: (String) throws -> String?
@@ -73,34 +70,6 @@ final class LiveCaptionSession: ObservableObject {
         self.describeChange = describeChange
         self.sleep = sleep
         audio.onFinished = { [weak self] in self?.speechFinished() }
-    }
-
-    func down(perform: @escaping (LiveCaptionPressState.Action) -> Void) {
-        for action in press.down(at: services.now(), running: isRunning) { perform(action) }
-        schedulePress(perform: perform)
-    }
-
-    func up(perform: @escaping (LiveCaptionPressState.Action) -> Void) {
-        for action in press.up(at: services.now()) { perform(action) }
-        schedulePress(perform: perform)
-    }
-
-    func cancelPress() {
-        pressTimer?.cancel()
-        pressTimer = nil
-        press.cancel()
-    }
-
-    private func schedulePress(perform: @escaping (LiveCaptionPressState.Action) -> Void) {
-        pressTimer?.cancel()
-        guard let deadline = press.deadline else { return }
-        pressTimer = Task {
-            do {
-                try await Task.sleep(for: .seconds(deadline - services.now()))
-            } catch { return }
-            for action in press.advance(to: services.now()) { perform(action) }
-            schedulePress(perform: perform)
-        }
     }
 
     func announce(_ text: String) {
@@ -178,7 +147,7 @@ final class LiveCaptionSession: ObservableObject {
     }
 
     func shutdown() async {
-        let pending = Array(requests.values) + [work, sampling, pressTimer].compactMap { $0 }
+        let pending = Array(requests.values) + [work, sampling].compactMap { $0 }
         stop()
         for task in pending { await task.value }
     }
@@ -206,7 +175,6 @@ final class LiveCaptionSession: ObservableObject {
         previous = nil
         isRunning = false
         isAnnouncing = false
-        cancelPress()
         message = ""
     }
 

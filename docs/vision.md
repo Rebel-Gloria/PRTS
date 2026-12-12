@@ -15,7 +15,9 @@
 | DeepSeek | `deepseek-flash`，`api.deepseek.com/chat/completions` | `thinking: {type: disabled}` |
 | 自定义 | 用户指定的 HTTPS 模型接口（仅填基础地址时自动补全 `/chat/completions`） | 仅发送标准字段 |
 
-联网服务采用兼容 OpenAI 的流式 Chat Completions 接口，照片以 `data:image/jpeg;base64` 传入请求正文。客户端仅读取首个 choice 的 `delta.content`，忽略思考内容，在收到完整回答后开始朗读。连接中断、缺少结束标志或触发长度上限时，未完成回答会被丢弃并播报失败提示（流式字幕则跳过该句继续运行）。
+联网服务采用兼容 OpenAI 的流式 Chat Completions 接口，照片以 `data:image/jpeg;base64` 传入请求正文。客户端读取候选编号 `index` 为 `0` 的 `delta.content`，忽略思考内容和其他候选的回答。服务省略编号时，客户端使用第一项。
+
+客户端收到完整回答后才开始朗读。如果候选编号无效、连接中断、缺少结束标志或触发长度上限，客户端会丢弃未完成的回答并播报失败提示。流式字幕会跳过该句并继续运行。
 
 - **通义千问 Omni 开关**（`photoDescription.qwenOmni`，默认关闭）：开启后全部千问请求改用 `qwen3.8-omni-flash`，准确度提高但耗时增加；客户端仍强制发送 `enable_thinking: false`。
 - **提问时深度思考**（`photoDescription.questionThinking` / `.deepseek`，默认关闭）：仅作用于语音提问。测试中开启后等待时间显著延长而质量无稳定提升，因此默认关闭。

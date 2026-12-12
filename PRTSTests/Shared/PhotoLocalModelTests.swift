@@ -336,19 +336,22 @@ struct RemoteTextReadingTests {
             }
             return try #require(image.jpegData(compressionQuality: 0.8))
         }
-        for omni in [false, true] {
-            UserDefaults.standard.set(omni, forKey: PhotoChatProvider.qwenOmniKey)
-            defer { UserDefaults.standard.removeObject(forKey: PhotoChatProvider.qwenOmniKey) }
-            let opening = try await LiveCaptionBackend.captionOpening(jpeg: video[0], key: key)
+        for service in [PhotoChatService.qwen, .qwenOmni] {
+            let opening = try await LiveCaptionBackend.captionOpening(
+                jpeg: video[0],
+                key: key,
+                service: service
+            )
             #expect(!opening.isEmpty)
             let start = Date()
             let caption = try await LiveCaptionBackend.caption(
                 video: video,
                 previous: nil,
-                key: key
+                key: key,
+                service: service
             )
             print(
-                "PRTS_CAPTION omni=\(omni) \(String(format: "%.2f", Date().timeIntervalSince(start))) s: \(opening) | \(caption)"
+                "PRTS_CAPTION omni=\(service == .qwenOmni) \(String(format: "%.2f", Date().timeIntervalSince(start))) s: \(opening) | \(caption)"
             )
             #expect(!caption.isEmpty)
         }

@@ -39,23 +39,25 @@ final class CameraManager: ObservableObject {
         self.rgbCamera = rgbCamera
         rgbCamera.setSceneActive(isActive())
     }
-    private var wantsCameraRunning = false
+    private(set) var requestedRunning = false
     private var pausedForTextReading = false
     private var sceneActive = true
-    private var sessionRequested = false
-    private var startGeneration = UUID()
     private var modeTransition: UUID?
     private var pendingCameraReleases = 0
     private(set) var lowVisionMode = false
     var rgbSession: AVCaptureSession { rgbCamera.session }
-    var requestedRunning: Bool { wantsCameraRunning }
+    private var ownsCamera: Bool {
+        requestedRunning && !pausedForTextReading && modeTransition == nil
+            && pendingCameraReleases == 0
+    }
+    // A queued handoff can complete before the next UI snapshot.
+    private var sessionRunning: Bool {
+        lowVisionMode ? rgbCamera.running : model.engine.store.read().running
+    }
     var suspendsFeedback: Bool {
-        !wantsCameraRunning || pausedForTextReading || !sceneActive || !isActive()
+        !ownsCamera || !sceneActive || !isActive()
     }
     @Published private(set) var state: CameraState = .idle
-    /// The home screen reads this right after `poll` and no view shows it, so it is not
-    /// published: a new result arrives ten times a second.
-    private(set) var latestSceneResult: SceneResult?
     /// What views read from `model` without observing it: the operation message and the shape
     /// of the camera image.
     private struct ModelPresentation: Equatable {
@@ -68,22 +70,13 @@ final class CameraManager: ObservableObject {
     /// Runs every 0.1 s. Assigning a published property redraws the home screen even when the
     /// value is the same, so only changes are published.
     func poll(suspendFeedback: Bool) {
-        let runningIntent = sessionRequested && wantsCameraRunning && !pausedForTextReading
-        model.feedbackSuspended =
-            suspendFeedback || !runningIntent || suspendsFeedback || !isActive()
-        model.poll()
+        let spatialActive = !lowVisionMode && !suspendsFeedback
+        model.poll(suspendFeedback: suspendFeedback || !spatialActive)
         if lowVisionMode { rgbCamera.setOrientation(model.snapshot.orientation) }
-        latestSceneResult =
-            runningIntent && !lowVisionMode && !suspendsFeedback
-            ? SceneSnapshotAdapter.measuredResult(
-                model.snapshot,
-                now: ProcessInfo.processInfo.systemUptime
-            ) : nil
         let running = lowVisionMode ? rgbCamera.running : model.snapshot.running
-        if !running && startTask == nil { sessionRequested = false }
         let authorization = authorizationStatus()
         let current: CameraState
-        if running && runningIntent {
+        if running && ownsCamera {
             current = .running
         } else if model.requestingPermission {
             // The system prompt appears only while authorisation is undetermined; on every
@@ -109,7 +102,7 @@ final class CameraManager: ObservableObject {
         }
     }
     func startCamera() {
-        wantsCameraRunning = true
+        requestedRunning = true
         resumeCameraIfNeeded()
     }
     /// Switching modes releases the current camera before its replacement opens the device.
@@ -194,15 +187,7 @@ final class CameraManager: ObservableObject {
         }
     }
     private func resumeCameraIfNeeded() {
-        guard wantsCameraRunning, !pausedForTextReading, sceneActive, modeTransition == nil,
-            pendingCameraReleases == 0
-        else {
-            return
-        }
-        guard !sessionRequested else { return }
-        sessionRequested = true
-        let id = UUID()
-        startGeneration = id
+        guard ownsCamera, sceneActive, startTask == nil, !sessionRunning else { return }
         model.requestingPermission = true
         model.engine.diagnostics.event(
             "camera_start_requested",
@@ -217,27 +202,33 @@ final class CameraManager: ObservableObject {
                     ? try await permission() : true
                 try Task.checkCancellation()
                 model.requestingPermission = false
+                // Dispatch queues have no current Swift task. Capture this start's handle
+                // so a later foreground request cannot reauthorize an earlier queued start.
+                let shouldStart: @Sendable () -> Bool = { [startTask] in
+                    startTask?.isCancelled == false
+                }
                 if lowVisionMode && allowed && sceneActive && isActive() {
                     model.errorMessage = nil
                     model.permissionMessage = nil
                     let started = await withCheckedContinuation { done in
-                        rgbCamera.start { done.resume(returning: $0) }
+                        rgbCamera.start(shouldStart: shouldStart) { done.resume(returning: $0) }
                     }
-                    guard startGeneration == id else { return }
+                    try Task.checkCancellation()
                     if !started {
                         model.errorMessage = String(localized: "camera.error.noRearCamera")
                     }
                 } else if !lowVisionMode || !allowed {
-                    await model.start(allowed: allowed, isActive: sceneActive && isActive())
+                    await model.start(
+                        allowed: allowed,
+                        isActive: sceneActive && isActive(),
+                        shouldStart: shouldStart
+                    )
                 }
                 try Task.checkCancellation()
-                guard startGeneration == id else { return }
                 startTask = nil
                 poll(suspendFeedback: true)
-            } catch is CancellationError {
-                // The cancelling operation owns the next camera state.
             } catch {
-                guard startGeneration == id else { return }
+                guard !Task.isCancelled else { return }
                 ErrorLog.application.record(error, source: .camera)
                 startTask = nil
                 model.requestingPermission = false
@@ -248,7 +239,7 @@ final class CameraManager: ObservableObject {
         poll(suspendFeedback: true)
     }
     func stopCamera(completion: @escaping @Sendable () -> Void = {}) {
-        wantsCameraRunning = false
+        requestedRunning = false
         pauseCamera(completion: completion)
     }
     /// OCR temporarily owns the camera without changing the user's guidance intent.
@@ -261,18 +252,15 @@ final class CameraManager: ObservableObject {
         if isActive { resumeCameraIfNeeded() }
     }
     private func cancelStart() {
-        startGeneration = UUID()
-        sessionRequested = false
         startTask?.cancel()
         startTask = nil
         model.requestingPermission = false
     }
     private func pauseCamera(completion: @escaping @Sendable () -> Void = {}) {
         cancelStart()
-        model.feedbackSuspended = true
         pendingCameraReleases += 1
         let camera = rgbCamera
-        model.engine.stop {
+        model.engine.stop { [weak self] in
             camera.stop { [weak self] in
                 Task { @MainActor [weak self] in
                     self?.pendingCameraReleases -= 1
@@ -281,20 +269,19 @@ final class CameraManager: ObservableObject {
                 }
             }
         }
-        model.poll()
-        latestSceneResult = nil
+        model.poll(suspendFeedback: true)
         state = .idle
     }
-    func lifecycle(_ phase: ScenePhase) {
+    func lifecycle(_ phase: ScenePhase, suspendFeedback: Bool = false) {
         sceneActive = phase == .active
         rgbCamera.setSceneActive(sceneActive && isActive())
         // A permission/start operation cannot take the camera while the app is inactive.
         // Once running, retain the session; ARKit/AVFoundation handle OS interruptions.
-        if phase != .active, startTask != nil, !model.snapshot.running, !rgbCamera.running {
+        if phase != .active, startTask != nil, !sessionRunning {
             cancelStart()
         }
         model.lifecycle(phase)
-        poll(suspendFeedback: phase != .active)
+        poll(suspendFeedback: suspendFeedback || phase != .active)
         if phase == .active { resumeCameraIfNeeded() }
     }
 }

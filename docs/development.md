@@ -149,7 +149,7 @@ git diff --check
 > [!IMPORTANT]
 > IPA 未签名，安装前需要使用自己的签名或侧载工具重新签名。Dev 会自动保存现场画面、空间数据和提问音频。CI 验证构建与包内模型完整性，不代表已通过真机传感器或真实推理验收。
 
-GitHub 的单个 Release 附件必须小于 2 GiB。`scripts/package_ipa.py` 在上传前检查大小、设备平台、源码提交、真实推理库符号及模型 SHA-256；任一检查失败都会停止发布。
+GitHub 的单个 Release 附件必须小于 2 GiB。`scripts/package_ipa.py` 在上传前检查大小、设备平台、源码提交、构建配置、推理静态库符号和模型 SHA-256。应用中 `PRTSBuildConfiguration` 的值必须与打包参数一致。缺少该字段的旧应用需要重新构建。
 
 ### 代码格式化
 
@@ -221,6 +221,8 @@ flowchart LR
 
 `read_recording.py` 将未封存、旧格式、丢帧及写入失败列入 `warnings`，可继续回放已落盘记录。对已封存的 v3 段，工具还会核对各流计数及完整序号。记录、附件或视频引用损坏，以及没有录制清单时，工具将问题列入 `issues` 并以退出码 1 结束。
 
+`read_recording.py` 和 `read_diag.py --verify-data` 会核对采集、分析和预测记录与二进制附件头中的 `epoch`、`frameID` 和时间戳。即使两个附件大小相同且各自的校验值正确，交换不同帧的附件引用也会报错。提取深度帧或预测帧时，工具会在写入文件前核对这些字段。
+
 如需从已配对设备直接提取录制目录，请在 Mac 上运行：
 
 ```sh
@@ -255,6 +257,9 @@ python3 scripts/pull_recordings.py --device <设备标识> --output <录制文�
 |---|---|
 | 回放当前源码 | `run.sh` 调用 `run_product.sh`，串联 `prepare_product.py`、`ReplayProduct.swift`、`metrics_product.py` 与 `seal_product.py` |
 | 复现第二轮历史实验 | `run_round2.sh`，使用 `prepare.py`、`Replay.swift` 与 `metrics.py`；原型源码按固定历史提交提取，`SpatialCore` 使用当前工作区 |
+
+> [!NOTE]
+> 这两条命令面向原评测集。准备脚本在输入目录中查找名称含 `11-28-26Z` 的录制，使用 `scripts/read_attachments.py` 校验旧采样文件并补齐可恢复的缺帧。Swift 回放仍要求附件带有 SHA-256。第二轮实验还需要本地 Git 包含 `prepare.py` 指定的历史提交。
 
 ASTRA 按规划候选计算路线和语音代理指标，不重建首页完整的语音、振动和渲染状态。历史初始化提示不计作障碍。若要判断某帧是否实际发起提示，需要结合录制事件或重放首页反馈链路，见[验证结果](validation.md)。
 

@@ -4,17 +4,16 @@ Reports data gaps honestly; depth frames are measurements, not safety ground tru
 """
 
 import argparse
-import hashlib
 import json
+import math
 import re
 import struct
-import zlib
 from collections import Counter
 from pathlib import Path
 
+from read_attachments import MAX_ATTACHMENT, attachment
 from summarize_session import stats
 
-MAX_ATTACHMENT = 64 * 1024 * 1024
 VIDEO_NAME = r"rgb-[A-Za-z0-9-]+\.mp4"
 MEDIA_SUFFIXES = {
     "externalImageFiles": {".jpg", ".jpeg", ".png", ".heic"},
@@ -39,51 +38,48 @@ def records(path, issues):
                 issues.append({"file": path.name, "line": n, "error": str(e)})
 
 
-def attachment(directory, ref):
-    if not isinstance(ref, dict):
-        raise ValueError("invalid attachment reference")
-    name = ref.get("file", "")
-    codec = ref.get("codec")
-    if not re.fullmatch(r"data-[0-9]{5,}\.bin", name) or codec not in ("raw", "deflate-raw"):
-        raise ValueError("invalid attachment filename or codec")
-    offset, length, expected = (
-        ref.get(k) for k in ("offset", "compressedBytes", "uncompressedBytes")
-    )
-    if not all(isinstance(x, int) and not isinstance(x, bool) for x in (offset, length, expected)):
-        raise ValueError("invalid attachment sizes")
-    if offset < 0 or not 0 <= length <= MAX_ATTACHMENT or not 0 <= expected <= MAX_ATTACHMENT:
-        raise ValueError("attachment outside size bounds")
-    path = directory / name
-    if path.is_symlink():
-        raise ValueError("attachment must not be a symlink")
-    with path.open("rb") as f:
-        f.seek(offset)
-        header = f.read(8)
-        if len(header) != 8 or struct.unpack("<II", header) != (length, expected):
-            raise ValueError("missing/mismatched binary header")
-        encoded = f.read(length)
-        if len(encoded) != length:
-            raise ValueError("truncated binary payload")
-    if codec == "raw":
-        if length != expected:
-            raise ValueError("invalid raw attachment size")
-        raw = encoded
-    else:
-        decoder = zlib.decompressobj(-15)
-        try:
-            raw = decoder.decompress(encoded, expected + 1)
-        except zlib.error as error:
-            raise ValueError("invalid deflate stream") from error
-        if (
-            len(raw) != expected
-            or not decoder.eof
-            or decoder.unused_data
-            or decoder.unconsumed_tail
+def sensor_frame(raw):
+    if len(raw) < 4:
+        raise ValueError("Missing sensor header")
+    length = struct.unpack_from("<I", raw)[0]
+    if not 0 < length <= len(raw) - 4:
+        raise ValueError("Invalid sensor header length")
+    header = json.loads(raw[4 : 4 + length])
+    if (
+        not isinstance(header, dict)
+        or header.get("kind") != "sensor_frame"
+        or header.get("schemaVersion") != 1
+    ):
+        raise ValueError("Unsupported sensor packet")
+    payload = memoryview(raw)[4 + length :]
+    end = 0
+    names = set()
+    for section in header["sections"]:
+        name, offset, size = (section[k] for k in ("name", "offset", "bytes"))
+        width, height = section["width"], section["height"]
+        if not all(
+            isinstance(x, int) and not isinstance(x, bool) for x in (offset, size, width, height)
         ):
-            raise ValueError("invalid decompressed size or stream")
-    if ref.get("sha256") and hashlib.sha256(raw).hexdigest() != ref["sha256"]:
-        raise ValueError("attachment checksum mismatch")
-    return raw
+            raise ValueError("Invalid sensor dimensions")
+        if name in names or offset != end or size < 0 or offset + size > len(payload):
+            raise ValueError("Invalid sensor section")
+        if width < 0 or height < 0:
+            raise ValueError("Negative sensor dimensions")
+        if name == "feature_points":
+            expected = header["featureCount"] * 20
+        elif name in ("depth", "smoothed_depth"):
+            expected = width * height * 4
+        elif name in ("confidence", "smoothed_confidence"):
+            expected = width * height
+        else:
+            raise ValueError("Unknown sensor section")
+        if size != expected:
+            raise ValueError("Sensor dimensions do not match payload")
+        names.add(name)
+        end += size
+    if end != len(payload):
+        raise ValueError("Trailing sensor bytes")
+    return header, payload
 
 
 def depth_frame(raw):
@@ -152,6 +148,28 @@ def relative_frame(raw):
     return header, raw[4 + size :]
 
 
+FRAME_READERS = {"capture": sensor_frame, "analysis": depth_frame, "prediction": relative_frame}
+
+
+def verified_frame(stream, raw, payload, *, legacy):
+    """Decode the packet before comparing its identity to the corresponding log row."""
+    packet = FRAME_READERS[stream](raw)
+    header = packet[0]
+    frame = payload["frame"] if stream == "analysis" else payload
+    for key in ("epoch", "frameID", "timestamp"):
+        if key == "timestamp" and legacy and key not in frame and key not in header:
+            continue
+        logged, stored = frame.get(key), header.get(key)
+        types = (int, float) if key == "timestamp" else (int,)
+        if type(logged) not in types or type(stored) not in types or logged != stored:
+            raise ValueError(f"Frame identity mismatch for {key}: log={logged}, header={stored}")
+        if isinstance(logged, float) and not math.isfinite(logged):
+            raise ValueError("Invalid frame timestamp")
+    if stream == "prediction" and header.get("modelRevision") != frame.get("modelRevision"):
+        raise ValueError("prediction/log identity mismatch")
+    return packet
+
+
 def mesh_frame(raw):
     """Read full build 5 binary mesh; legacy JSON mesh remains supported by the caller."""
     if len(raw) < 4:
@@ -186,6 +204,7 @@ def mesh_frame(raw):
 
 def summarize(directory, verify=False):
     manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+    legacy = manifest.get("schemaVersion", 0) < 3
     issues = []
     output = {
         "runID": manifest.get("runID"),
@@ -319,17 +338,8 @@ def summarize(directory, verify=False):
             if verify and "attachment" in row:
                 try:
                     raw = attachment(directory, row["attachment"])
-                    if stream == "analysis":
-                        header, _, _ = depth_frame(raw)
-                        frame = p.get("frame", {})
-                        for key in ("epoch", "frameID"):
-                            if frame.get(key) is not None and header.get(key) != frame[key]:
-                                raise ValueError("depth/log identity mismatch")
-                    elif stream == "prediction":
-                        header, _ = relative_frame(raw)
-                        for key in ("epoch", "frameID", "modelRevision"):
-                            if header.get(key) != p.get(key):
-                                raise ValueError("prediction/log identity mismatch")
+                    if stream in FRAME_READERS:
+                        verified_frame(stream, raw, p, legacy=legacy)
                     elif stream == "mesh":
                         if p.get("attachmentKind") == "mesh_frame_binary_v1":
                             mesh, _, _, _ = mesh_frame(raw)
@@ -339,7 +349,7 @@ def summarize(directory, verify=False):
                             if mesh.get(key) != p.get(key):
                                 raise ValueError("mesh/log identity mismatch")
                     output["attachmentVerified"] += 1
-                except (ValueError, OSError, zlib.error) as e:
+                except (ValueError, OSError, KeyError, TypeError, AttributeError) as e:
                     output["attachmentErrors"].append(
                         {"stream": stream, "sequence": row.get("sequence"), "error": str(e)}
                     )
@@ -423,6 +433,12 @@ def summarize(directory, verify=False):
     return output
 
 
+def legacy_export(directory):
+    # Standalone diagnostic files can predate the recording manifest.
+    manifest = directory / "manifest.json"
+    return not manifest.exists() or json.loads(manifest.read_bytes()).get("schemaVersion", 0) < 3
+
+
 def extract(directory, identity, destination):
     epoch, frame_id = (int(x) for x in identity.split(":"))
     issues = []
@@ -432,7 +448,9 @@ def extract(directory, identity, destination):
             if "attachment" not in row:
                 raise ValueError("This analysis frame has no saved depth; inspect depthReadStatus")
             raw = attachment(directory, row["attachment"])
-            header, depth, confidence = depth_frame(raw)
+            header, depth, confidence = verified_frame(
+                "analysis", raw, row["payload"], legacy=legacy_export(directory)
+            )
             # Unique destination prevents overwriting another measurement or leaving stale confidence.
             target = destination / f"epoch-{epoch}-frame-{frame_id}"
             target.mkdir(parents=True, exist_ok=False)
@@ -455,7 +473,8 @@ def extract_prediction(directory, identity, destination):
     for row in records(directory / "prediction.jsonl", []):
         p = row["payload"]
         if p.get("epoch") == epoch and p.get("frameID") == frame_id and "attachment" in row:
-            header, data = relative_frame(attachment(directory, row["attachment"]))
+            raw = attachment(directory, row["attachment"])
+            header, data = verified_frame("prediction", raw, p, legacy=legacy_export(directory))
             target = destination / f"prediction-epoch-{epoch}-frame-{frame_id}"
             target.mkdir(parents=True, exist_ok=False)
             (target / "metadata.json").write_text(json.dumps(header, ensure_ascii=False, indent=2))

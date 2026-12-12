@@ -28,6 +28,9 @@ struct SharedSnapshot: Sendable {
     var analysisFPS: Double = 0
     var meshMS: Double = 0
     var running = false
+    /// The home screen may refresh the camera between speech ticks. This boundary belongs
+    /// to the polled copy only, so pausing feedback leaves the underlying survey intact.
+    var feedbackPausedThrough: UInt64 = 0
     var interrupted = false
     var geometryEnabled = false
     var minimumGeometryFrameID: UInt64 = 0
@@ -82,7 +85,8 @@ struct SharedSnapshot: Sendable {
     }
     func feedbackEvidence(now: Double) -> GroundFeedbackEvidence? {
         if usesMonocular { return .unmapped }
-        return activeGeometryResult(now: now)?.groundFeedbackEvidence
+        guard let result, presentationGate.allowsMeasurement(result, now: now) else { return nil }
+        return result.groundFeedbackEvidence
     }
     var latestFeedbackFrameID: UInt64 {
         max(result?.frameID ?? 0, pathUpdate.continuity?.frameID ?? 0)

@@ -10,6 +10,7 @@ import zlib
 from pathlib import Path
 
 from pull_recordings import pack
+from read_diag import summarize
 from read_recording import audio_packets, extract, sensor_frame, validate
 
 
@@ -151,6 +152,58 @@ class RecordingTests(unittest.TestCase):
                 json.dumps(row) + "\n" + json.dumps(second) + "\n", encoding="utf-8"
             )
             self.assertEqual(validate(root)["issues"], [])
+
+    def test_swapped_sensor_attachments_fail_even_with_valid_sizes_and_counts(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest = {
+                "schemaVersion": 3,
+                "format": "prts-recording",
+                "finalized": True,
+                "recordCounts": {"capture": 2},
+                "lastSequence": 2,
+            }
+            (root / "manifest.json").write_text(json.dumps(manifest))
+            rows = []
+            with (root / "data-00000.bin").open("wb") as binary:
+                for frame_id in (1, 2):
+                    frame = dict(epoch=1, frameID=frame_id, timestamp=frame_id / 10)
+                    header = dict(**frame, kind="sensor_frame", schemaVersion=1, sections=[])
+                    data = json.dumps(header).encode()
+                    raw = struct.pack("<I", len(data)) + data
+                    ref = dict(
+                        file="data-00000.bin",
+                        codec="raw",
+                        offset=binary.tell(),
+                        compressedBytes=len(raw),
+                        uncompressedBytes=len(raw),
+                    )
+                    binary.write(struct.pack("<II", len(raw), len(raw)) + raw)
+                    rows.append(dict(sequence=frame_id, payload=frame, attachment=ref))
+
+            def save():
+                (root / "capture.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+            save()
+            self.assertEqual(validate(root)["issues"], [])
+            self.assertEqual(summarize(root, verify=True)["attachmentVerified"], 2)
+            for field, value in (("epoch", 2), ("frameID", True), ("timestamp", 0.11)):
+                with self.subTest(field=field, value=value):
+                    frame = rows[0]["payload"]
+                    original, frame[field] = frame[field], value
+                    save()
+                    self.assertIn(field, validate(root)["issues"][0]["error"])
+                    self.assertIn(
+                        field, summarize(root, verify=True)["attachmentErrors"][0]["error"]
+                    )
+                    frame[field] = original
+            rows[0]["attachment"], rows[1]["attachment"] = (
+                rows[1]["attachment"],
+                rows[0]["attachment"],
+            )
+            save()
+            self.assertEqual(len(validate(root)["issues"]), 2)
+            self.assertEqual(len(summarize(root, verify=True)["attachmentErrors"]), 2)
 
     def test_capture_requires_attachment_even_when_counts_match(self):
         with tempfile.TemporaryDirectory() as temporary:

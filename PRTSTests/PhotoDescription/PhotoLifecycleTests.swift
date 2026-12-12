@@ -136,7 +136,7 @@ private final class PhotoFixture {
             services: services
         )
     }
-    func perform(_ action: PhotoPressState.Action) {
+    func perform(_ action: PhotoAction) {
         _ = coordinator.perform(
             action,
             capture: { [state] longestSide in
@@ -151,6 +151,30 @@ private final class PhotoFixture {
 
 @MainActor
 struct PhotoLifecycleTests {
+    @Test func rejectedLateHoldCannotSendAnExplicitAccessibilityQuestion() async {
+        let f = PhotoFixture()
+        f.perform(.startRecording)
+        await f.coordinator.work?.value
+        var time = 1.0
+        let input = PhotoButtonInput(now: { time })
+        func handle(_ event: PhotoPressState.Action) -> Bool {
+            guard case .photo(let action) = event else { return false }
+            return f.coordinator.perform(action, capture: { _ in Task { Data() } }, silence: {})
+        }
+        input.down(captionsRunning: false, perform: handle)
+        time += 0.501
+        input.up(perform: handle)
+        #expect(!f.state.events.contains("stop-mic"))
+        #expect(await f.network.requests.isEmpty)
+
+        f.perform(.stopRecording)
+        await f.network.waitForRequests(1)
+        #expect(await f.network.requests.count == 1)
+        await f.network.reply(0, "门口。")
+        await f.coordinator.work?.value
+        #expect(f.audio.spoken == ["门口。"])
+    }
+
     @Test func cancellingAnotherPressDoesNotDiscardASubmittedPhoto() async {
         let f = PhotoFixture()
         f.perform(.shortCapture)

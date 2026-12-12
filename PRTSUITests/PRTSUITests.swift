@@ -634,7 +634,8 @@ final class PRTSUITests: XCTestCase {
         first.launchArguments += ["-AppleLanguages", "(zh-Hans)", "-\(guideShownKey)", "NO"]
         first.launch()
         XCTAssertTrue(first.navigationBars["使用说明"].waitForExistence(timeout: 10))
-        XCTAssertTrue(first.staticTexts["你可以随时在设置的最下方重新查看这份说明。"].exists)
+        XCTAssertTrue(first.buttons["userGuideReadButton"].exists)
+        XCTAssertTrue(first.staticTexts["你可以随时在“设置”最下方轻点“使用说明”重新查看这份说明。"].exists)
         add(screenshot(first, "User guide on first launch"))
         first.buttons["完成"].tap()
         XCTAssertTrue(first.buttons["settingsButton"].waitForExistence(timeout: 5))

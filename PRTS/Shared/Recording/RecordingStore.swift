@@ -77,9 +77,15 @@ nonisolated final class RecordingStore: @unchecked Sendable {
     var admissionGeneration: UInt64 { lock.withLock { generation } }
 
     #if PRTS_DEV
-    private func admit(_ kind: String, bytes: Int, videoFrame: Bool = false) -> UInt64? {
+    private func admit(
+        _ kind: String,
+        bytes: Int,
+        generation expected: UInt64? = nil,
+        videoFrame: Bool = false
+    ) -> UInt64? {
         guard isEnabled else { return nil }
         return lock.withLock {
+            guard expected == nil || expected == generation else { return nil }
             state.attempted[kind, default: 0] += 1
             guard !clearing, ProcessInfo.processInfo.systemUptime >= capacityRetryAt,
                 state.pending < 128,
@@ -176,16 +182,14 @@ nonisolated final class RecordingStore: @unchecked Sendable {
     ) {
         #if PRTS_DEV
         let cost = max(estimatedBytes, 4096)
-        guard let token = admit(stream.rawValue, bytes: cost) else { return }
+        guard let token = admit(stream.rawValue, bytes: cost, generation: expectedGeneration) else {
+            return
+        }
         let received = ProcessInfo.processInfo.systemUptime
         let wallTime = Date().timeIntervalSince1970
         queue.async { [self] in
             defer { complete(cost) }
-            guard expectedGeneration == nil || expectedGeneration == token,
-                valid(token, kind: stream.rawValue)
-            else {
-                return
-            }
+            guard valid(token, kind: stream.rawValue) else { return }
             do {
                 try prepare()
                 try write(
@@ -389,6 +393,12 @@ nonisolated final class RecordingStore: @unchecked Sendable {
         line.append(
             contentsOf: "\"writtenUptime\":\(written),\"recordedWallTime\":\(wallTime),".utf8
         )
+        var pendingAttachment: (file: FileHandle, offset: UInt64, bytes: Int)?
+        defer {
+            if let pendingAttachment {
+                try? pendingAttachment.file.truncate(atOffset: pendingAttachment.offset)
+            }
+        }
         if let binary = packet.binary {
             let stored =
                 packet.alreadyCompressed
@@ -407,9 +417,9 @@ nonisolated final class RecordingStore: @unchecked Sendable {
             var rawLength = UInt32(binary.count).littleEndian
             var header = withUnsafeBytes(of: &compressedLength) { Data($0) }
             withUnsafeBytes(of: &rawLength) { header.append(contentsOf: $0) }
+            pendingAttachment = (output, offset, header.count + stored.count)
             try output.write(contentsOf: header)
             try output.write(contentsOf: stored)
-            segmentBytes += header.count + stored.count
             let codec = packet.alreadyCompressed ? "raw" : "deflate-raw"
             line.append(
                 contentsOf: "\"attachment\":{\"file\":\"\(name)\",\"offset\":\(offset),".utf8
@@ -418,7 +428,6 @@ nonisolated final class RecordingStore: @unchecked Sendable {
                 contentsOf: "\"codec\":\"\(codec)\",\"compressedBytes\":\(stored.count),".utf8
             )
             line.append(contentsOf: "\"uncompressedBytes\":\(binary.count)},".utf8)
-            lock.withLock { state.bytesWritten += header.count + stored.count }
         }
         line.append(contentsOf: "\"payload\":".utf8)
         line.append(packet.json)
@@ -432,9 +441,13 @@ nonisolated final class RecordingStore: @unchecked Sendable {
             try? streamHandle.truncate(atOffset: lineStart)
             throw error
         }
+        // A complete JSONL line commits its attachment, even if the checkpoint fails.
+        let binaryBytes = pendingAttachment?.bytes ?? 0
+        pendingAttachment = nil
+        segmentBytes += binaryBytes
         sequence = next
         lock.withLock {
-            state.bytesWritten += line.count
+            state.bytesWritten += line.count + binaryBytes
             state.written[stream, default: 0] += 1
         }
         streamCounts[stream, default: 0] += 1

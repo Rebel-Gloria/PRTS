@@ -2,20 +2,62 @@ import Combine
 import Foundation
 import SpatialCore
 
+enum GuidanceOutput {
+    case full, hapticsOnly, paused, settings
+
+    var hapticsEnabled: Bool { self == .full || self == .hapticsOnly }
+
+    func applyingCameraPause(_ suspended: Bool) -> Self {
+        suspended && hapticsEnabled ? .paused : self
+    }
+}
+
 @MainActor
 final class FeedbackCoordinator: ObservableObject {
     private var policy = FeedbackPolicy()
     private var turnPolicy = TurnAnnouncementPolicy()
     private var routeSpeech = RouteAnnouncementPolicy()
     private var session = WaypointFeedbackSession()
-    var reportedLoss: Bool { session.alerts.reportedLoss }
+    private var reportedLoss: Bool { session.alerts.reportedLoss }
 
     private var hasWaypointFeedback = false
     private var turnGoal: UInt64?
     private var mutedSpeechThrough: UInt64 = 0
     private var withheldRouteThrough: UInt64 = 0
 
-    func synchronizeSession(_ snapshot: SharedSnapshot, speech: SpeechManager) {
+    func update(
+        _ snapshot: SharedSnapshot,
+        output: GuidanceOutput,
+        speech: any PerceptionSpeech,
+        now: Double = ProcessInfo.processInfo.systemUptime,
+        vibrate: () -> Void
+    ) {
+        let waypoint = output.hapticsEnabled ? snapshot.activeWaypointUpdate(now: now) : nil
+        synchronizeSession(snapshot, speech: speech)
+        mutedSpeechThrough = max(mutedSpeechThrough, snapshot.feedbackPausedThrough)
+        let wasReportingLoss = reportedLoss
+        if !output.hapticsEnabled {
+            resetAlerts()
+        } else if let alert = alert(snapshot, waypoint: waypoint, now: now) {
+            if snapshot.pathOptions.haptics { vibrate() }
+            if alert == .lost && output == .full { speakLoss(using: speech) }
+        }
+        guard output == .full else {
+            pauseSpeech(through: snapshot.latestFeedbackFrameID)
+            // Settings owns its announcements until the user returns to the home screen.
+            if output != .settings { speech.cancelPerceptionSpeech() }
+            return
+        }
+        if wasReportingLoss && !reportedLoss { speech.cancelPerceptionSpeech() }
+        consume(snapshot, waypoint: waypoint, speech: speech, now: now)
+    }
+
+    func pause(through frameID: UInt64) {
+        resetAlerts()
+        pauseSpeech(through: frameID)
+    }
+
+    private func synchronizeSession(_ snapshot: SharedSnapshot, speech: any PerceptionSpeech) {
         if session.synchronize(
             epoch: snapshot.epoch,
             parameterVersion: snapshot.parameterVersion,
@@ -27,7 +69,7 @@ final class FeedbackCoordinator: ObservableObject {
     }
 
     /// Runs whenever vibration may play, also while live captions own the voice.
-    func alert(
+    private func alert(
         _ snapshot: SharedSnapshot,
         waypoint: PathUpdate?,
         now: Double
@@ -63,25 +105,24 @@ final class FeedbackCoordinator: ObservableObject {
     }
 
     /// Reset only the active alert timers; a new session discards the latches as well.
-    func resetAlerts() { session.alerts.pause() }
+    private func resetAlerts() { session.alerts.pause() }
 
-    func pauseSpeech(through frameID: UInt64? = nil) {
+    private func pauseSpeech(through frameID: UInt64? = nil) {
         if let frameID { mutedSpeechThrough = max(mutedSpeechThrough, frameID) }
         session.speech.pauseObservations()
         policy.reset()  // A raw-sector candidate still needs consecutive observations.
     }
 
-    func speakLoss(using speech: SpeechManager) {
+    private func speakLoss(using speech: any PerceptionSpeech) {
         guard speech.voiceAnnouncementsEnabled else { return }
         session.speech.reset()  // Recovery can supersede this spoken loss, not a muted haptic.
         speech.speakPerception(speech.interfaceString("speech.guidance.lost"))
     }
 
-    func consume(
+    private func consume(
         _ snapshot: SharedSnapshot,
         waypoint: PathUpdate?,
-        raw: SceneResult?,
-        speech: SpeechManager,
+        speech: any PerceptionSpeech,
         now: Double
     ) {
         guard speech.voiceAnnouncementsEnabled else {
@@ -120,10 +161,7 @@ final class FeedbackCoordinator: ObservableObject {
                 return
             }
             consumeDirection(snapshot, waypoint: waypoint, speech: speech, now: now)
-        } else if let raw, raw.frame.sessionEpoch == result.epoch,
-            raw.frame.parameterVersion == result.parameterVersion,
-            raw.frame.frameID == result.frameID
-        {
+        } else if let raw = SceneSnapshotAdapter.measuredResult(snapshot, now: now) {
             consume(raw, now: now, speech: speech)
         }
     }
@@ -132,7 +170,7 @@ final class FeedbackCoordinator: ObservableObject {
     private func consumeDirection(
         _ snapshot: SharedSnapshot,
         waypoint: PathUpdate?,
-        speech: SpeechManager,
+        speech: any PerceptionSpeech,
         now: Double
     ) {
         if waypoint != nil || snapshot.pathUpdate.waypointGuidance != nil {
@@ -221,11 +259,10 @@ final class FeedbackCoordinator: ObservableObject {
         lastSpokenResultID = nil
     }
 
-    func consume(
+    private func consume(
         _ result: SceneResult,
-        now: Double = ProcessInfo.processInfo.systemUptime,
-        speech: SpeechManager,
-        announceCandidates: Bool = true
+        now: Double,
+        speech: any PerceptionSpeech
     ) {
         lastConsumedResultID = result.id
         for event in policy.evaluate(result, now: now) {
@@ -245,7 +282,6 @@ final class FeedbackCoordinator: ObservableObject {
                 return
 
             case .observedCandidate(_, let sector):
-                guard announceCandidates else { continue }
                 session.speech.reset()
                 lastSpokenResultID = event.resultID
                 let zh = sector == .left ? "左侧" : (sector == .right ? "右侧" : "中间")

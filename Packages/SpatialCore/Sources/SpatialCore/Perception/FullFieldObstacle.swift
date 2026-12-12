@@ -1,5 +1,17 @@
 import simd
 
+extension ResultPresentationGate {
+    /// A full-field obstacle is measured from current depth alone. Keep the normal
+    /// geometry and route gates intact, including their floor expiry checks.
+    public func allowsMeasurement(_ result: AnalysisResult, now: Double) -> Bool {
+        switch geometryBlockReason(result, now: now) {
+        case nil: true
+        case "ground_reference_expired": result.groundFeedbackEvidence == .fullFieldObstacle
+        default: false
+        }
+    }
+}
+
 extension DepthObservation {
     /// Only used for structurally valid native depth without usable mapped ground.
     func hasFullFieldObstacle(parameters p: ProbeParameters) -> Bool {

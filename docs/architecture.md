@@ -13,14 +13,14 @@ PRTS 由主应用和两个本地 Swift Package 组成。核心避障算法位于
 | `PRTS/Features/Guidance/` | 相机意图控制（`Capture/`）、预览视图（`Views/`）、语音振动反馈（`Feedback/`）与空间适配（`Integration/`） | `CameraManager`、`RGBCamera`、`FeedbackCoordinator`、`SpeechManager`、`PathHaptics` |
 | `PRTS/Spatial/` | ARKit 会话、帧快照、渲染器与诊断录制适配 | `ProbeEngine`、`ProbeViewModel`、`ProbeRenderer` |
 | `PRTS/Features/PhotoDescription/` | 短按画面描述与按住语音提问的协调、路由与提示词 | `PhotoDescriptionCoordinator` |
-| `PRTS/Features/LiveCaption/` | 流式字幕采样调度、多击仲裁策略与千问视频请求 | `LiveCaptionSession` |
+| `PRTS/Features/LiveCaption/` | 流式字幕采样调度、朗读与千问视频请求 | `LiveCaptionSession` |
 | `PRTS/Features/TextReading/` | 独占主摄拍照、多后端文字识别与逐句朗读 | `TextReadingSession` |
 | `PRTS/Features/Settings/` | 设置页、智能服务配置与使用说明解析朗读 | `SettingsView`、`IntelligenceSettingsView`、`UserGuide`、`UserGuideDocument` |
 | `PRTS/Features/Developer/` | Dev 录制包的系统分享界面 | `RecordingShareSheet` |
 | `PRTS/Shared/Intelligence/` | 联网流式协议、HTTPS 安全检查、钥匙串凭证与本机模型路径 | `PhotoChatService`、`IntelligenceFeature` |
 | `PRTS/Shared/Imaging/` | 相机预览、图像转正、缩放与 JPEG 编码 | `CaptureSessionPreview`、`PhotoImageEncoder` |
 | `PRTS/Shared/Audio/` | 音频会话租约管理、TTS 输出、提示音与系统语音识别 | `AudioSessionCoordinator`、`AnswerAudioOutput`、`PhotoSpeechRecognizer` |
-| `PRTS/Shared/Input/` | 按键状态判定、硬件按键接入与交互偏好 | `PhotoPressState`、`PhotoHardwareButtons`、`InteractionPreferences` |
+| `PRTS/Shared/Input/` | 按键计时、连按判定、硬件按键接入与交互偏好 | `PhotoButtonInput`、`PhotoPressState`、`PhotoHardwareButtons`、`InteractionPreferences` |
 | `PRTS/Shared/Diagnostics/` | 运行期应用错误日志 | `ErrorLog`、`ErrorReporter` |
 | `PRTS/Shared/Recording/` | Dev 自动录制、交互录制上下文、原图音频附件、视频分段与 ZIP 打包 | `RecordingStore`、`DevInteractionRecording`、`RecordingVideoWriter`、`RecordingArchive` |
 | `Packages/SpatialCore/` | 地面与障碍分析（`Perception/`）、路线规划（`Routing/`）、播报与触觉策略（`Feedback/`） | `SpatialAnalyzer`、`PathPredictor` |
@@ -53,7 +53,7 @@ flowchart TD
     Home --> Feedback[FeedbackCoordinator]
 ```
 
-`ContentView` 持有各功能协调器，并集中管理交互权与反馈门控。进入设置、暂时失焦或切换前后台时，应用保留相机和计算运行意图，仅静音语音和振动，避免频繁重启 ARKit 会话。若系统在后台挂起或中断会话，回到前台后仅使用当前有效新结果。只有**读文字**需要独占后置主摄，开始前暂停当前采集并在结束后归还控制权。
+`ContentView` 持有各功能协调器，并集中管理交互权与反馈门控。进入设置、使用说明、首页失焦或发生音频中断时，应用暂停语音和振动反馈，取消包括已提交在内的描述画面、语音提问和读文字。流式字幕仅暂停朗读（关闭“允许使用云端服务”时会停止），恢复后不补播过时结果。期间应用保留已运行的空间会话和运行意图，避免频繁重启 ARKit 会话。若系统在后台挂起或中断会话，回到前台后仅使用合格的新证据。只有**读文字**需要独占后置主摄，开始前暂停当前采集并在结束后归还控制权。
 
 低视力模式下，应用切换至 `RGBCamera` 保留普通相机预览、画面描述、语音提问和流式字幕，同时暂停 ARKit、LiDAR 和空间算法。`CameraImageSnapshot` 屏蔽底层图像源差异，使画面描述、提问与流式字幕无需区分当前采集后端。该模式下仍可调用读文字，但读文字会接管相机，不与 `RGBCamera` 同时拍摄。
 
@@ -83,10 +83,12 @@ ARSession
 | `probe.session` 队列 | ARKit 帧回调 | 构造 `FrameSnapshot` 投递至 `LatestMailbox`；会话启停请求也在此按序执行 |
 | `probe.analysis` 队列 | 信箱收到新帧 | `drainAnalysis` 运行分析与规划，将候选结果写入录制数据，仅把通过时效检查的结果发布至 `SharedStore` |
 | `probe.mesh` 队列 | ARKit 网格锚点更新 | 经 `MeshInbox` 合并后写入 `SharedStore.meshes`，供分析作为结构先验 |
-| 主线程（每 0.1 s） | `ContentView` 定时器 | 读取快照驱动 `PathHaptics` 振动并每 1 s 写一次录制心跳；随后由 `FeedbackCoordinator` 评估异常告警与语音播报 |
+| 主线程（每 0.1 s） | `ContentView` 定时器 | 由 `HomeFeedback` 确定可用的反馈通道。相机轮询刷新快照并驱动方向振动。`FeedbackCoordinator` 使用同一份快照评估告警和语音，只有关闭路径规划时才转换扇区测量。Dev 每 1 s 写一次录制心跳 |
 | 主线程（30 fps） | `MTKView` 绘制回调 | `ProbeRenderer` 读取 `SharedStore` 渲染相机画面与可选的扫描网格 |
 
 `LatestMailbox` 仅保留最新一帧，未及处理的旧帧会被丢弃并在 Dev 录制中计数。每次主线程轮询统一评估静音门控条件：画面描述或提问、读文字、设置页、按住停止、低视力模式、使用说明、非活跃状态或音频中断之一成立时，语音和振动同时暂停；流式字幕仅暂停避障语音，方向振动与异常振动继续输出。
+
+语音和振动同时暂停时，`ProbeViewModel` 在相机快照中记录暂停期间最后一次测量的帧号。返回首页时会再刷新一次快照，纳入两次轮询之间完成的分析。恢复后，语音和方向振动都要等到新的有效测量。更新相机位姿不会触发旧提示，也不会清空测绘结果。
 
 ## 路线状态与更新规则
 
@@ -140,30 +142,32 @@ ARSession
 | 停止避障 | 清除运行意图，取消未完成权限请求，立即暂停反馈 | `CameraManager` |
 | 开始读文字 | 终止字幕和描述；通过 `pauseForTextReading(completion:)` 暂停会话但保留运行意图，会话停止后再打开主摄 | `ContentView`、`CameraManager` |
 | 读文字退出 | 停止主摄后调用 `finishTextReading(isActive:)` 解除占用；在前台时立即恢复已启动的避障，在后台时待回到前台恢复 | `TextReadingSession`、`CameraManager` |
-| 打开设置 / 失焦 | 保持相机与计算，仅关闭语音振动；未完成启动的请求不得在非活跃状态抢占相机 | `ContentView`、`CameraManager` |
+| 打开设置 / 失焦 | 保留已运行的空间会话与运行意图（若系统中断，回前台后仅使用合格新证据），暂停语音和振动。打开设置、使用说明或首页失焦均取消包括已提交在内的描述画面、语音提问和读文字（读文字结束后归还相机），流式字幕仅暂停朗读（关闭“允许使用云端服务”时停止），恢复后不补播过时结果。未完成启动的请求不得在非活跃状态抢占相机 | `ContentView`、`CameraManager` |
 | 进入后台 | 不主动停止空间会话；封存录制片段，由系统接管后台中断限制 | `ProbeViewModel`、`RecordingStore` |
-| 系统音频中断 | 暂停反馈并停止当前朗读；未松手提交的提问立即释放麦克风并取消，已提交的请求继续处理但不再朗读本次回答 | `ContentView`、`PhotoDescriptionCoordinator` |
+| 系统音频中断 | 暂停反馈并停止当前朗读。未松手提交的提问立即释放麦克风，包括已提交在内的描述画面、语音提问和读文字均会取消（读文字结束后归还相机）。流式字幕仅暂停朗读，恢复后不补播过时结果 | `ContentView`、`PhotoDescriptionCoordinator` |
 | ARKit 系统中断 | 不主动暂停或重置会话；清空旧证据并推进 `epoch`，待系统恢复及有效跟踪帧到达 | `ProbeEngine` |
 | RGB 媒体服务重置 | 仅在用户仍要求运行、应用活跃且中断结束时尝试重建一次 | `RGBCamera`、`RGBCameraRecovery` |
 | 切换低视力模式 | 先停 ARKit 并清空空间输入，再启普通 RGB；关闭时按相反顺序切回 | `CameraManager` |
 
-用户显式停止避障后，任何迟到的权限回调或读文字结束回调均不得重新拉起相机。低视力与读文字共用 `CaptureSessionPreview` 显示已有会话，视图存续期间不更换会话或旋转策略，也不负责相机启停。低视力预览跟随界面方向，读文字预览固定竖屏。
+相机权限获批后，ARKit 和普通相机在各自的采集队列中启动会话。队列执行启动操作时会检查发起该操作的任务是否已取消。回到前台后发起的新请求不会使旧请求重新生效。用户显式停止避障后，迟到的权限回调或读文字结束回调均不得重新拉起相机。
+
+低视力与读文字共用 `CaptureSessionPreview` 显示已有会话，视图存续期间不更换会话或旋转策略，也不负责相机启停。低视力预览跟随界面方向，读文字预览固定竖屏。
 
 开启“点按停止”或检测到辅助触控、切换控制时，主按钮切为轻点停止。若已启用辅助触控但未通过 `UIAccessibility.isAssistiveTouchRunning` 检测到，需在设置中手动打开“点按停止”。
 
 ## 拍照按键分发链路
 
-屏幕拍照按钮与实体按键事件均先经过流式字幕的连按仲裁，再路由到目标功能：
+屏幕拍照按钮与实体按键共用一套计时规则。首页根据按键判定结果调用对应的功能。
 
 ```text
 ContentView.photoDown
-  → LiveCaptionSession.down → LiveCaptionPressState
+  → PhotoButtonInput.down → PhotoPressState
       ├─ .photo：交给 PhotoDescriptionCoordinator.perform（短按描述 / 按住提问）
-      ├─ .start：连按三下时中止描述并启动流式字幕
-      └─ .stop：字幕运行中按一下退出
+      ├─ .startCaptions：连按三下时中止描述并启动流式字幕
+      └─ .stopCaptions：字幕运行中按一下退出
 ```
 
-按键时间阈值见[交互与设置规格](usage.md)。
+如果松手时已达到长按阈值，但定时器尚未执行，`PhotoButtonInput` 会依次处理开始和停止录音。只有本次开始录音的请求获准后，才会处理配对的停止操作。这样可以避免误送通过旁白单独发起的提问。按键时间阈值见[交互与设置规格](usage.md)。
 
 ## 设计约束
 

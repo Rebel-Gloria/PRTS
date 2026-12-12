@@ -6,8 +6,8 @@ import unittest
 import zlib
 from pathlib import Path
 
+from read_attachments import attachment
 from read_diag import (
-    attachment,
     depth_frame,
     extract,
     extract_prediction,
@@ -232,6 +232,23 @@ class DiagnosticReaderTests(unittest.TestCase):
             json.dumps(dict(payload=h, attachment=self.binary(raw))) + "\n"
         )
         self.assertEqual(len(summarize(self.root, verify=True)["attachmentErrors"]), 1)
+        with self.assertRaisesRegex(ValueError, "frameID"):
+            extract_prediction(self.root, "2:4", self.root / "extract")
+        self.assertFalse((self.root / "extract").exists())
+
+    def test_depth_extraction_checks_frame_and_v3_timestamp_before_writing(self):
+        ref = self.binary(self.depth())
+        (self.root / "manifest.json").write_text(json.dumps(dict(schemaVersion=3)))
+        for frame_id, field in ((4, "frameID"), (3, "timestamp")):
+            with self.subTest(field=field):
+                frame = dict(epoch=2, frameID=frame_id)
+                row = dict(payload=dict(frame=frame), attachment=ref)
+                (self.root / "analysis.jsonl").write_text(json.dumps(row) + "\n")
+                errors = summarize(self.root, verify=True)["attachmentErrors"]
+                self.assertIn(field, errors[0]["error"])
+                with self.assertRaisesRegex(ValueError, field):
+                    extract(self.root, f"2:{frame_id}", self.root / "extract")
+                self.assertFalse((self.root / "extract").exists())
 
     def test_portable_binary_roundtrip(self):
         raw = self.depth()
@@ -267,9 +284,11 @@ class DiagnosticReaderTests(unittest.TestCase):
 
     def test_checksum_detects_corruption(self):
         ref = self.binary(self.depth())
-        ref["sha256"] = "wrong"
-        with self.assertRaises(ValueError):
-            attachment(self.root, ref)
+        for digest in ("wrong", "", None, False):
+            with self.subTest(digest=digest), self.assertRaisesRegex(ValueError, "checksum"):
+                attachment(self.root, {**ref, "sha256": digest})
+        with self.assertRaisesRegex(ValueError, "filename"):
+            attachment(self.root, {**ref, "file": None})
 
     def test_truncated_attachment_is_not_silently_accepted(self):
         ref = self.binary(self.depth())

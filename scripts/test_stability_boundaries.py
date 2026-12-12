@@ -1,6 +1,5 @@
 """Check home feedback gating and feature cancellation on focus changes."""
 
-import itertools
 import json
 import re
 import unittest
@@ -15,33 +14,29 @@ class StabilityBoundaryTests(unittest.TestCase):
     def test_home_feedback_shares_all_existing_pause_conditions(self):
         source = (ROOT / "PRTS/Features/Home/ContentView.swift").read_text(encoding="utf-8")
         poll = source.split(".onReceive(pollTimer)", 1)[1].split(".onChange", 1)[0]
-        expression = re.search(r"let suspendHaptics =\s+(.*?)\n\s*//", poll, re.S)[1]
-        names = (
-            "camera.suspendsFeedback",
-            "photo.busy",
-            "reading",
-            "isShowingSettings",
-            "isHoldingStop",
-            "guidanceSuppressed",
-            "scenePhase != .active",
-            "audioInterrupted",
+        # HomeFeedbackTests exercises all combinations in Swift. Check the actual view wiring.
+        wiring = swift_code(
+            source.split("private var homeFeedback:", 1)[1].split("private func", 1)[0]
         )
-        for flags in itertools.product((False, True), repeat=len(names)):
-            evaluated = expression
-            for name, flag in zip(names, flags, strict=True):
-                evaluated = evaluated.replace(name, str(flag))
-            self.assertEqual(eval(" ".join(evaluated.replace("||", "or").split())), any(flags))
+        for binding in (
+            "enabled:homeFeedbackEnabled",
+            "settingsVisible:isShowingSettings",
+            "lowVision:lowVisionMode",
+            "photoBusy:photo.busy",
+            "reading:textReading.phase!=.idle",
+            "holdingStop:isHoldingStop",
+            "captioning:liveCaption.suspendsFeedback",
+            "scenePhase==.active&&homeActionsAvailable&&!audioInterrupted",
+            "!isShowingSettings&&!isShowingUserGuide",
+        ):
+            self.assertIn(binding, wiring)
         code = swift_code(poll)
-        # Live captions pause speech only; vibration keeps running under them.
-        self.assertIn("letsuspendFeedback=suspendHaptics||liveCaption.suspendsFeedback", code)
-        self.assertIn("camera.poll(suspendFeedback:suspendHaptics)", code)
-        self.assertIn("ifsuspendHaptics{feedback.resetAlerts()", code)
-        self.assertIn("if!suspendFeedback{", code)
-        self.assertIn(
-            "else{feedback.pauseSpeech(through:snapshot.latestFeedbackFrameID)"
-            "if!isShowingSettings{speechManager.cancelPerceptionSpeech()}",
-            code,
+        self.assertIn("letoutput=homeFeedback.guidance", code)
+        self.assertLess(
+            code.index("camera.poll(suspendFeedback:!output.hapticsEnabled)"),
+            code.index("feedback.update(camera.model.snapshot,"),
         )
+        self.assertIn("output.applyingCameraPause(camera.model.feedbackSuspended)", code)
 
     def test_focus_changes_cancel_interactions_and_preserve_guidance(self):
         source = (ROOT / "PRTS/Features/Home/ContentView.swift").read_text(encoding="utf-8")

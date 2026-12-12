@@ -12,7 +12,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "scripts"))
-from read_dev_capture import decode  # noqa: E402 -- repository script path is added above
+from read_attachments import legacy_capture  # noqa: E402 -- repository script path is added above
 
 
 def records(p):
@@ -279,12 +279,12 @@ def main():
             unrecovered.append([e, fid])
             continue
         directory = pathlib.Path(sample["directory"])
-        ev = json.loads(decode(directory, sample["evidence"]))
+        ev = json.loads(legacy_capture(directory, sample["evidence"]))
         # The original Dev Capture depth header contains priors/parameters too. Verify
         # this exact attachment independently, then let Swift recompute all perception.
         from read_diag import depth_frame
 
-        header, _, _ = depth_frame(decode(directory, sample["depth"]))
+        header, _, _ = depth_frame(legacy_capture(directory, sample["depth"]))
         assert (header["epoch"], header["frameID"]) == (e, fid)
         assert all(k in header for k in ["priors", "parameters", "directionStable"])
         analysis_ev = ev["analysis"]

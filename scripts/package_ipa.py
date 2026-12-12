@@ -31,13 +31,15 @@ def model_checksums():
     return entries
 
 
-def validate_app(app, commit, expected_models):
+def validate_app(app, commit, expected_models, configuration):
     with (app / "Info.plist").open("rb") as source:
         info = plistlib.load(source)
     if info.get("CFBundlePackageType") != "APPL" or info.get("DTPlatformName") != "iphoneos":
         raise ValueError("Only a device application can be distributed")
     if info.get("PRTSCommit") != commit:
         raise ValueError("Application source commit does not match the tested commit")
+    if info.get("PRTSBuildConfiguration") != configuration:
+        raise ValueError("Application build configuration does not match the requested package")
     executable = info.get("CFBundleExecutable", "")
     if not executable or Path(executable).name != executable or not (app / executable).is_file():
         raise ValueError("Missing application executable")
@@ -116,7 +118,7 @@ def main():
     if app.suffix != ".app":
         parser.error("Expected an .app bundle")
     models = model_checksums()
-    info = validate_app(app, args.commit, models)
+    info = validate_app(app, args.commit, models, args.configuration)
     executable = app / info["CFBundleExecutable"]
     architectures = subprocess.check_output(["lipo", "-archs", str(executable)], text=True).split()
     if architectures != ["arm64"]:

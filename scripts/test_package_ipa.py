@@ -18,6 +18,7 @@ class PackageIPATests(unittest.TestCase):
             "DTPlatformName": "iphoneos",
             "CFBundleExecutable": "PRTS",
             "PRTSCommit": "a" * 40,
+            "PRTSBuildConfiguration": "Release",
         }
         (app / "Info.plist").write_bytes(plistlib.dumps(info))
         (app / "PRTS").write_bytes(b"executable")
@@ -29,18 +30,36 @@ class PackageIPATests(unittest.TestCase):
     def test_rejects_placeholder_weights_wrong_commit_and_simulator(self):
         with tempfile.TemporaryDirectory() as temporary:
             app, info, checksums = self.fixture(Path(temporary))
-            self.assertEqual(validate_app(app, "a" * 40, checksums), info)
+            self.assertEqual(validate_app(app, "a" * 40, checksums, "Release"), info)
             with self.assertRaises(ValueError):
-                validate_app(app, "b" * 40, checksums)
+                validate_app(app, "b" * 40, checksums, "Release")
             info["DTPlatformName"] = "iphonesimulator"
             (app / "Info.plist").write_bytes(plistlib.dumps(info))
             with self.assertRaises(ValueError):
-                validate_app(app, "a" * 40, checksums)
+                validate_app(app, "a" * 40, checksums, "Release")
             info["DTPlatformName"] = "iphoneos"
             (app / "Info.plist").write_bytes(plistlib.dumps(info))
             (app / "LocalVLM/model.gguf").write_bytes(b"")
             with self.assertRaises(ValueError):
-                validate_app(app, "a" * 40, checksums)
+                validate_app(app, "a" * 40, checksums, "Release")
+
+    def test_requires_the_requested_configuration_in_the_built_app(self):
+        source = Path(__file__).resolve().parents[1] / "PRTS/Info.plist"
+        self.assertEqual(
+            plistlib.loads(source.read_bytes())["PRTSBuildConfiguration"], "$(CONFIGURATION)"
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            app, info, checksums = self.fixture(Path(temporary))
+            for actual, requested in (("Dev", "Release"), ("Release", "Dev")):
+                info["PRTSBuildConfiguration"] = actual
+                (app / "Info.plist").write_bytes(plistlib.dumps(info))
+                self.assertEqual(validate_app(app, "a" * 40, checksums, actual), info)
+                with self.assertRaisesRegex(ValueError, "configuration"):
+                    validate_app(app, "a" * 40, checksums, requested)
+            del info["PRTSBuildConfiguration"]
+            (app / "Info.plist").write_bytes(plistlib.dumps(info))
+            with self.assertRaisesRegex(ValueError, "configuration"):
+                validate_app(app, "a" * 40, checksums, "Release")
 
     def test_payload_layout_and_size_failure_preserve_existing_outputs(self):
         with tempfile.TemporaryDirectory() as temporary:

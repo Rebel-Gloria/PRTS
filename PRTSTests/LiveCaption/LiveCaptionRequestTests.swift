@@ -10,7 +10,8 @@ struct LiveCaptionRequestTests {
         let request = try LiveCaptionBackend.request(
             video: frames,
             previous: previous,
-            key: "synthetic-test-key"
+            key: "synthetic-test-key",
+            service: .qwen
         )
         let data = try #require(request.httpBody)
         let body = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])

@@ -273,7 +273,9 @@ class SpatialIntegrationTests(unittest.TestCase):
         coordinator = (
             ROOT / "PRTS/Features/Guidance/Feedback/FeedbackCoordinator.swift"
         ).read_text()
-        self.assertIn("raw: camera.latestSceneResult", home)
+        self.assertIn("feedback.update(", home)
+        self.assertNotIn("SceneSnapshotAdapter", home)
+        self.assertIn("else if let raw = SceneSnapshotAdapter.measuredResult(", coordinator)
         self.assertNotIn("feedback.consumeDirection", home)
         self.assertIn("snapshot.feedbackEvidence(now: now)", coordinator)
         self.assertIn("private func consumeDirection(", coordinator)
@@ -404,7 +406,11 @@ class SpatialIntegrationTests(unittest.TestCase):
         home = (ROOT / "PRTS/Features/Home/ContentView.swift").read_text(encoding="utf-8")
         self.assertNotIn('Button("返回")', settings)
         self.assertIn("speech.speakSettingsScreen", settings)
-        self.assertIn("if !isShowingSettings { speechManager.cancelPerceptionSpeech() }", home)
+        self.assertIn("settingsVisible: isShowingSettings", home)
+        self.assertNotIn(
+            "cancelPerceptionSpeech",
+            home.split(".onReceive(pollTimer)", 1)[1].split(".onChange", 1)[0],
+        )
 
     def test_original_home_controls_and_theme_are_preserved(self):
         # Guard observable actions and accessibility contracts, not layout hashes.

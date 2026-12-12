@@ -246,13 +246,31 @@ struct RecordingStoreTests {
             store.clear { done.resume(returning: $0) }
         }
         try clearResult.get()
-        store.attachment(
-            data: Data([4, 5]),
-            kind: "late_original",
-            fileExtension: "bin",
-            generation: oldGeneration
-        )
-        store.event("after_clear")
+        // Sample on the disk queue so a stale reservation cannot drain before the check.
+        let (before, after) = await withCheckedContinuation { done in
+            store.flush {
+                let before = store.status()
+                store.attachment(
+                    data: Data([4, 5]),
+                    kind: "late_original",
+                    fileExtension: "bin",
+                    generation: oldGeneration
+                )
+                store.submit(
+                    .analysis,
+                    estimatedBytes: 64 * 1024 * 1024 + 1,
+                    generation: oldGeneration
+                ) {
+                    throw RecordingError.writeFailed
+                }
+                done.resume(returning: (before, store.status()))
+            }
+        }
+        #expect(after.attempted == before.attempted)
+        #expect(after.dropped == before.dropped)
+        #expect(after.pending == before.pending)
+        #expect(after.pendingBytes == before.pendingBytes)
+        store.event("after_clear", generation: store.admissionGeneration)
         await flush(store)
         let directories = try FileManager.default.contentsOfDirectory(
             at: root,
@@ -297,6 +315,47 @@ struct RecordingStoreTests {
         await flush(store)
         #expect(store.status().error != nil)
         #expect(store.status().failed["events"] == 1)
+    }
+
+    @Test func failedJSONLWriteRollsBackOnlyItsAttachment() async throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let store = RecordingStore(root: root)
+        store.attachment(data: Data([1, 2, 3]), kind: "first", fileExtension: "jpg")
+        await flush(store)
+        let before = store.status()
+        let run = root.appendingPathComponent(before.runID)
+        let binary = run.appendingPathComponent("data-00000.bin")
+        let first = try Data(contentsOf: binary)
+        #expect(first == Data([3, 0, 0, 0, 3, 0, 0, 0, 1, 2, 3]))
+
+        let index = run.appendingPathComponent("analysis.jsonl")
+        try files.createDirectory(at: index, withIntermediateDirectories: false)
+        store.submit(.analysis) {
+            .init(json: Data("{}".utf8), binary: Data([4, 5, 6]), alreadyCompressed: true)
+        }
+        await flush(store)
+        let afterFailure = store.status()
+        #expect(afterFailure.failed["analysis"] == 1)
+        #expect(afterFailure.written == before.written)
+        #expect(afterFailure.bytesWritten == before.bytesWritten)
+        #expect(try Data(contentsOf: binary) == first)
+
+        try files.removeItem(at: index)
+        store.submit(.analysis) {
+            .init(json: Data("{}".utf8), binary: Data([7, 8]), alreadyCompressed: true)
+        }
+        await flush(store)
+        let line = try Data(contentsOf: index)
+        let row = try #require(JSONSerialization.jsonObject(with: line) as? [String: Any])
+        let ref = try #require(row["attachment"] as? [String: Any])
+        #expect(row["sequence"] as? Int == 3)
+        #expect(ref["file"] as? String == binary.lastPathComponent)
+        #expect(ref["offset"] as? Int == first.count)
+        let last = Data([2, 0, 0, 0, 2, 0, 0, 0, 7, 8])
+        #expect(try Data(contentsOf: binary) == first + last)
+        #expect(store.status().bytesWritten == before.bytesWritten + line.count + last.count)
     }
 
     @Test func rawAttachmentAndLifecycleSurviveAWriteFailure() async throws {

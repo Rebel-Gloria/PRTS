@@ -193,6 +193,48 @@ struct PhotoDescriptionTests {
         #expect(try stream.finish() == "前方有一把椅子。")
     }
 
+    @Test func onlyThePrimaryChoiceContributesTextOrAFinishReason() throws {
+        var stream = PhotoChatStream()
+        try stream.receive(
+            line: """
+                data: {"choices":[{"delta":{"content":"前方"}},{"delta":{"content":"备选"}}]}
+                """
+        )
+        try stream.receive(line: "")
+        try stream.receive(
+            line: """
+                data: {"choices":[{"index":1,"delta":{"content":"备选"}},\
+                {"index":0,"delta":{"content":"有门。"},"finish_reason":"stop"}]}
+                """
+        )
+        #expect(try stream.finish() == "前方有门。")
+    }
+
+    @Test func aSecondaryChoiceCannotCompleteAPartialAnswer() throws {
+        var stream = PhotoChatStream()
+        try stream.receive(
+            line: """
+                data: {"choices":[{"delta":{"content":"半句"}},{"finish_reason":"stop"}]}
+                """
+        )
+        #expect(throws: PhotoChatError.incompleteStream) { try stream.finish() }
+    }
+
+    @Test(arguments: ["null", "\"0\"", "false", "-1", "0.5"])
+    func malformedChoiceIndexCannotHideTruncation(index: String) throws {
+        var stream = PhotoChatStream()
+        try stream.receive(line: #"data: {"choices":[{"index":0,"delta":{"content":"前方"}}]}"#)
+        try stream.receive(line: "")
+        try stream.receive(
+            line: "data: {\"choices\":[{\"index\":\(index),\"finish_reason\":\"length\"}]}"
+        )
+        #expect(throws: PhotoChatError.malformedStream) {
+            try stream.receive(line: "")
+            try stream.receive(line: "data: [DONE]")
+            _ = try stream.finish()
+        }
+    }
+
     @Test func truncatedResponseIsNotSpoken() throws {
         var stream = PhotoChatStream()
         try stream.receive(line: "data: {\"choices\":[{\"delta\":{\"content\":\"半句\"}}]}")
@@ -200,7 +242,7 @@ struct PhotoDescriptionTests {
         #expect(throws: PhotoChatError.self) { try stream.finish() }
     }
 
-    @Test(arguments: [("length", 8), ("content_filter", 5)])
+    @Test(arguments: [("length", 8), ("content_filter", 5), ("error", 5)])
     func serviceTruncationFailsEvenWithDone(reason: String, code: Int) throws {
         var stream = PhotoChatStream()
         try stream.receive(line: "data: {\"choices\":[{\"delta\":{\"content\":\"半句\"}}]}")
@@ -216,6 +258,18 @@ struct PhotoDescriptionTests {
         } catch let error as PhotoChatError {
             #expect(error.errorCode == code)
             #expect(!stream.completed)
+        }
+    }
+
+    @Test(arguments: ["\r", "\n", "\r\n"])
+    func embeddedCredentialLineBreaksFailBeforeBuildingARequest(lineBreak: String) {
+        #expect(throws: PhotoChatError.missingKey) {
+            try PhotoChatProtocol.request(
+                jpeg: Data([1]),
+                text: "test",
+                key: "test\(lineBreak)only",
+                system: nil
+            )
         }
     }
 

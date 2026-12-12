@@ -22,6 +22,7 @@ nonisolated final class TestProbeSession: ProbeSession, @unchecked Sendable {
 
 nonisolated final class TestRGBCamera: RGBCapturing, @unchecked Sendable {
     let session = AVCaptureSession()
+    private let queue: DispatchQueue
     private let lock = NSLock()
     private var isRunning = false
     private var events: [String] = []
@@ -30,15 +31,29 @@ nonisolated final class TestRGBCamera: RGBCapturing, @unchecked Sendable {
     var running: Bool { lock.withLock { isRunning } }
     var sceneVisibility: [Bool] { lock.withLock { visibility } }
 
+    init(queue: DispatchQueue = DispatchQueue(label: "test.rgb")) {
+        self.queue = queue
+    }
+
+    func setSessionRunning(_ running: Bool) { lock.withLock { isRunning = running } }
+
     func setSceneActive(_ active: Bool) { lock.withLock { visibility.append(active) } }
     func setOrientation(_ orientation: ImageOrientation) {}
     func snapshot(orientation: ImageOrientation) -> CameraImageSnapshot? { nil }
-    func start(completion: @escaping @Sendable (Bool) -> Void) {
-        lock.withLock {
-            isRunning = true
-            events.append("start")
+    func start(
+        shouldStart: @escaping @Sendable () -> Bool,
+        completion: @escaping @Sendable (Bool) -> Void
+    ) {
+        queue.async { [self] in
+            let start = shouldStart()
+            if start {
+                lock.withLock {
+                    isRunning = true
+                    events.append("start")
+                }
+            }
+            completion(start)
         }
-        completion(true)
     }
     func stop(completion: @escaping @Sendable () -> Void) {
         lock.withLock {
@@ -103,6 +118,19 @@ struct CameraRecoveryTests {
         later.startCamera()
         #expect(later.state == .starting)
         await stop(later)
+    }
+
+    @Test func deniedPermissionKeepsIntentWithoutEnablingFeedback() async {
+        let feedback = TestFeedback()
+        let camera = makeCamera(feedback: feedback, permission: { false }, authorization: .denied)
+        camera.startCamera()
+        await camera.startTask?.value
+        camera.poll(suspendFeedback: false)
+        #expect(camera.requestedRunning)
+        #expect(camera.state == .permissionDenied)
+        #expect(camera.model.feedbackSuspended)
+        #expect(feedback.suspended == true)
+        await stop(camera)
     }
 
     private func stop(_ camera: CameraManager) async {
@@ -180,7 +208,7 @@ struct CameraRecoveryTests {
         #expect(!coversMeasuredStep(camera, at: 4.01))
         #expect(camera.model.snapshot.result?.frameID == 2)
         #expect(camera.model.snapshot.epoch == epoch)
-        #expect(camera.latestSceneResult == nil)
+        #expect(SceneSnapshotAdapter.measuredResult(camera.model.snapshot, now: 2) == nil)
         #expect(throws: PhotoChatError.emptyInput) { _ = try camera.captureCaptionFrame() }
         #expect(session.operations == ["run"])
         await stop(camera)
@@ -197,7 +225,7 @@ struct CameraRecoveryTests {
         camera.lifecycle(.background)
         camera.poll(suspendFeedback: false)
         #expect(camera.model.feedbackSuspended)
-        #expect(camera.latestSceneResult == nil)
+        #expect(GuidanceOutput.full.applyingCameraPause(camera.model.feedbackSuspended) == .paused)
         camera.lifecycle(.active)
         #expect(!camera.model.feedbackSuspended)
         #expect(coversMeasuredStep(camera, at: 3.1))
@@ -226,7 +254,7 @@ struct CameraRecoveryTests {
         #expect(camera.model.snapshot.epoch > epoch)
         #expect(camera.model.snapshot.result == nil)
         #expect(!camera.model.snapshot.geometryEnabled)
-        #expect(camera.latestSceneResult == nil)
+        #expect(SceneSnapshotAdapter.measuredResult(camera.model.snapshot, now: 1) == nil)
         #expect(session.operations == ["run", "pause", "run"])
         await stop(camera)
     }
@@ -445,6 +473,41 @@ struct CameraRecoveryTests {
         await stop(camera)
     }
 
+    @Test(arguments: [false, true])
+    func focusLossRevokesAQueuedStart(lowVision: Bool) async {
+        let queue = DispatchQueue(label: "test.camera.pending")
+        let session = TestProbeSession()
+        let rgb = TestRGBCamera(queue: queue)
+        let camera = makeCamera(session: session, queue: queue, rgbCamera: rgb)
+        if lowVision {
+            await withCheckedContinuation { done in
+                camera.setLowVisionMode(true) { done.resume() }
+            }
+        }
+        let previous = session.operations
+        queue.suspend()
+        camera.startCamera()
+        let pending = camera.startTask
+        while camera.model.requestingPermission { await Task.yield() }
+        camera.lifecycle(.inactive)
+        queue.resume()
+        await pending?.value
+        camera.poll(suspendFeedback: true)
+        #expect(pending?.isCancelled == true)
+        #expect(session.operations == previous)
+        #expect(rgb.operations.isEmpty)
+        #expect(!camera.model.snapshot.running)
+        #expect(camera.state == .idle)
+        #expect(camera.requestedRunning)
+
+        camera.lifecycle(.active)
+        await camera.startTask?.value
+        #expect(session.operations == (lowVision ? previous : ["run"]))
+        #expect(rgb.operations == (lowVision ? ["start"] : []))
+        #expect(camera.state == .running)
+        await stop(camera)
+    }
+
     @Test func losingFocusAndReturningKeepsTheSameSession() async {
         let queue = DispatchQueue(label: "test.camera.foreground")
         let session = TestProbeSession()
@@ -502,6 +565,33 @@ struct CameraRecoveryTests {
         #expect(camera.model.snapshot.epoch > epoch)
         #expect(!camera.model.snapshot.geometryEnabled)
         await stop(camera)
+    }
+
+    @Test func lowVisionReflectsAnAutomaticRecoveryBetweenForegroundPolls() async {
+        let rgb = TestRGBCamera()
+        let camera = makeCamera(rgbCamera: rgb)
+        await withCheckedContinuation { done in
+            camera.setLowVisionMode(true) { done.resume() }
+        }
+        camera.startCamera()
+        await camera.startTask?.value
+        #expect(camera.state == .running)
+
+        // AVCaptureSession can be interrupted and recover without a scene phase change.
+        rgb.setSessionRunning(false)
+        camera.poll(suspendFeedback: true)
+        #expect(camera.state != .running)
+        #expect(camera.requestedRunning)
+        rgb.setSessionRunning(true)
+        camera.poll(suspendFeedback: true)
+        #expect(camera.state == .running)
+        camera.lifecycle(.active)
+        await camera.startTask?.value
+        #expect(rgb.operations == ["start"])
+        await stop(camera)
+        rgb.setSessionRunning(true)
+        camera.poll(suspendFeedback: true)
+        #expect(camera.state == .idle)
     }
 
     @Test func startDuringLowVisionHandoffWaitsForTheCameraRelease() async {
@@ -598,7 +688,7 @@ struct CameraRecoveryTests {
         #expect(camera.model.engine.store.read().running)
         #expect(camera.suspendsFeedback)
         #expect(camera.model.feedbackSuspended)
-        #expect(camera.latestSceneResult == nil)
+        #expect(GuidanceOutput.full.applyingCameraPause(camera.model.feedbackSuspended) == .paused)
         #expect(camera.state == .idle)
         queue.resume()
         await stop(camera)
@@ -619,7 +709,7 @@ struct CameraRecoveryTests {
             sessionQueue: queue
         )
         queue.suspend()
-        engine.start(device: [:])
+        engine.start(device: [:], shouldStart: { true })
         await withCheckedContinuation { done in
             engine.stop { done.resume() }
             #expect(session.operations.isEmpty)
@@ -627,7 +717,9 @@ struct CameraRecoveryTests {
         }
         #expect(session.operations == ["run", "pause"])
         #expect(!engine.store.read().running)
-        await withCheckedContinuation { done in engine.start(device: [:]) { done.resume() } }
+        await withCheckedContinuation { done in
+            engine.start(device: [:], shouldStart: { true }) { done.resume() }
+        }
         #expect(engine.store.read().running)
         #expect(session.operations == ["run", "pause", "run"])
         await withCheckedContinuation { done in engine.stop { done.resume() } }
@@ -645,6 +737,19 @@ struct CameraRecoveryTests {
         camera.model.permissionMessage = "camera.permission.denied"
         camera.poll(suspendFeedback: true)
         #expect(changes == 1)
+        withExtendedLifetime(observation) {}
+    }
+
+    @Test func spatialPollsDoNotPublishNewSettingsForUnchangedValues() {
+        let model = makeCamera().model
+        model.poll()
+        var changes = 0
+        let observation = model.objectWillChange.sink { _ in changes += 1 }
+        model.engine.store.update { $0.captureFPS = 30 }
+        model.poll()
+        model.poll()
+        #expect(model.snapshot.captureFPS == 30)
+        #expect(changes == 0)
         withExtendedLifetime(observation) {}
     }
 

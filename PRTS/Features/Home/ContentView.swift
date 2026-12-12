@@ -23,6 +23,7 @@ struct ContentView: View {
     @State private var resettingRecording = false
     #endif
     @StateObject private var camera = CameraManager()
+    @State private var photoInput = PhotoButtonInput()
     @StateObject private var photo = PhotoDescriptionCoordinator()
     @StateObject private var liveCaption = LiveCaptionSession()
     @StateObject private var feedback = FeedbackCoordinator()
@@ -104,13 +105,13 @@ struct ContentView: View {
                         busy: photo.busy,
                         volumeButtons: volumeButtons,
                         down: photoDown,
-                        up: { liveCaption.up(perform: performPhotoAction) },
+                        up: { photoInput.up(perform: performPhotoAction) },
                         cancelPress: {
-                            liveCaption.cancelPress()
+                            photoInput.cancel()
                             if !askingByTap { photo.cancelUnreleasedQuestion() }
                         },
                         cancelRequest: {
-                            liveCaption.cancelPress()
+                            photoInput.cancel()
                             photo.cancel()
                         },
                         setQuestionRecording: setQuestionRecording,
@@ -153,12 +154,10 @@ struct ContentView: View {
                 guard !resettingRecording else { return }
                 #endif
                 if newState != .running && (homeFeedbackEnabled || !camera.requestedRunning) {
-                    liveCaption.stop()
+                    stopLiveCaption()
                     photo.cancel()
                 }
-                guard homeFeedbackEnabled, !photo.busy,
-                    textReading.phase == .idle, !liveCaption.suspendsFeedback, !guidanceSuppressed
-                else { return }
+                guard homeFeedback.announcesCameraChanges else { return }
                 if !camera.model.snapshot.pathOptions.enabled
                     || (newState != .starting && newState != .running)
                 {
@@ -170,46 +169,14 @@ struct ContentView: View {
                 #if PRTS_DEV
                 guard !resettingRecording else { return }
                 #endif
-                // Text reading owns the voice until it ends; route speech would cut into the text.
-                let reading = textReading.phase != .idle
-                let suspendHaptics =
-                    camera.suspendsFeedback
-                    || photo.busy || reading
-                    || isShowingSettings || isHoldingStop
-                    || guidanceSuppressed || scenePhase != .active
-                    || audioInterrupted
-                // Live captions own the voice only. They run while the user walks, so
-                // vibration keeps guiding; pausing it left no obstacle feedback at all.
-                let suspendFeedback = suspendHaptics || liveCaption.suspendsFeedback
-                camera.poll(suspendFeedback: suspendHaptics)
-                let snapshot = camera.model.snapshot
-                let now = ProcessInfo.processInfo.systemUptime
-                let waypoint = suspendHaptics ? nil : snapshot.activeWaypointUpdate(now: now)
-                feedback.synchronizeSession(snapshot, speech: speechManager)
-                let wasReportingLoss = feedback.reportedLoss
-                if suspendHaptics {
-                    feedback.resetAlerts()
-                } else if let alert = feedback.alert(snapshot, waypoint: waypoint, now: now) {
-                    if snapshot.pathOptions.haptics { hapticManager.guidanceAlert() }
-                    if alert == .lost && !suspendFeedback {
-                        feedback.speakLoss(using: speechManager)
-                    }
-                }
-                if !suspendFeedback {
-                    if wasReportingLoss && !feedback.reportedLoss {
-                        speechManager.cancelPerceptionSpeech()
-                    }
-                    feedback.consume(
-                        snapshot,
-                        waypoint: waypoint,
-                        raw: camera.latestSceneResult,
-                        speech: speechManager,
-                        now: now
-                    )
-                } else {
-                    feedback.pauseSpeech(through: snapshot.latestFeedbackFrameID)
-                    if !isShowingSettings { speechManager.cancelPerceptionSpeech() }
-                }
+                let output = homeFeedback.guidance
+                camera.poll(suspendFeedback: !output.hapticsEnabled)
+                feedback.update(
+                    camera.model.snapshot,
+                    output: output.applyingCameraPause(camera.model.feedbackSuspended),
+                    speech: speechManager,
+                    vibrate: hapticManager.guidanceAlert
+                )
             }
             .onChange(of: operationMessage) { _, message in
                 // Errors are otherwise only visible text, which a blind user without VoiceOver
@@ -230,7 +197,7 @@ struct ContentView: View {
                 }
             }
             .onChange(of: uploadAllowed) { _, allowed in
-                if !allowed && liveCaption.isRunning { liveCaption.stop() }
+                if !allowed && liveCaption.isRunning { stopLiveCaption() }
             }
             .onChange(of: isShowingSettings) { _, shown in
                 updateFeatureFeedback()
@@ -259,7 +226,7 @@ struct ContentView: View {
                     didCompleteStopHold = false
                     hapticManager.stopHoldFeedback()
                 }
-                camera.lifecycle(phase)
+                camera.lifecycle(phase, suspendFeedback: !homeFeedback.guidance.hapticsEnabled)
                 if phase != .active { speechManager.stopCurrentSpeech() }
                 runPendingCommand()
             }
@@ -276,7 +243,6 @@ struct ContentView: View {
                 }
                 #endif
                 updateFeatureFeedback()
-                camera.poll(suspendFeedback: true)
                 if homeFeedbackEnabled { speechManager.speakHomeScreen(cameraState: camera.state) }
                 // The guide opens once, on the first launch. A launch from the Action button skips
                 // it so guidance can start at once; the guide stays in Settings.
@@ -356,8 +322,17 @@ struct ContentView: View {
         .preferredColorScheme(.dark)
     }
 
-    /// Low vision mode gives no guidance; the first-launch guide keeps it quiet while open.
-    private var guidanceSuppressed: Bool { lowVisionMode || isShowingUserGuide }
+    private var homeFeedback: HomeFeedback {
+        HomeFeedback(
+            enabled: homeFeedbackEnabled,
+            settingsVisible: isShowingSettings,
+            lowVision: lowVisionMode,
+            photoBusy: photo.busy,
+            reading: textReading.phase != .idle,
+            holdingStop: isHoldingStop,
+            captioning: liveCaption.suspendsFeedback
+        )
+    }
 
     private var homeActionsAvailable: Bool {
         #if PRTS_DEV
@@ -386,11 +361,11 @@ struct ContentView: View {
         photo.setFeedbackEnabled(enabled)
         liveCaption.setFeedbackEnabled(enabled)
         textReading.setFeedbackEnabled(enabled)
+        // Include measurements received since the last timer tick on either side of a pause.
+        camera.poll(suspendFeedback: true)
         if !enabled {
-            feedback.resetAlerts()
-            feedback.pauseSpeech(through: camera.model.snapshot.latestFeedbackFrameID)
+            feedback.pause(through: camera.model.snapshot.latestFeedbackFrameID)
             speechManager.cancelPerceptionSpeech()
-            camera.poll(suspendFeedback: true)
         }
     }
 
@@ -400,6 +375,7 @@ struct ContentView: View {
         let resume = camera.requestedRunning
         resettingRecording = true
         camera.model.clearingRecordings = true
+        let pendingPress = photoInput.cancel()
         updateFeatureFeedback()
         speechManager.stopCurrentSpeech()
         feedback.reset()
@@ -412,6 +388,7 @@ struct ContentView: View {
             let captionShutdown = Task { await liveCaption.shutdown() }
             let readingShutdown = Task { await textReading.shutdown() }
             await withCheckedContinuation { done in camera.stopCamera { done.resume() } }
+            await pendingPress?.value
             await photoShutdown.value
             await captionShutdown.value
             await readingShutdown.value
@@ -659,44 +636,48 @@ struct ContentView: View {
         guard homeFeedbackEnabled, camera.state == .running, !liveCaption.isRunning,
             recording ? !photo.busy : askingByTap && photo.busy
         else { return false }
-        liveCaption.cancelPress()
-        performPhotoAction(.photo(recording ? .startRecording : .stopRecording))
-        askingByTap = recording && photo.busy
-        return photo.busy
+        photoInput.cancel()
+        let accepted = performPhotoAction(.photo(recording ? .startRecording : .stopRecording))
+        askingByTap = recording && accepted
+        return accepted
     }
 
     private func photoDown() {
         retryInterruptedAudioForAction()
         guard homeFeedbackEnabled else { return }
-        liveCaption.down(perform: performPhotoAction)
+        photoInput.down(captionsRunning: liveCaption.isRunning, perform: performPhotoAction)
     }
 
-    private func performPhotoAction(_ action: LiveCaptionPressState.Action) {
-        guard homeFeedbackEnabled else { return }
+    private func stopLiveCaption() {
+        photoInput.cancel()
+        liveCaption.stop()
+    }
+
+    private func performPhotoAction(_ action: PhotoPressState.Action) -> Bool {
+        guard homeFeedbackEnabled else { return false }
         switch action {
         case .photo(let action):
             liveCaption.interruptAnnouncement()
             photo.localized = { speechManager.interfaceString($0) }
-            if !photo.perform(
+            return photo.perform(
                 action,
                 capture: { try camera.capturePhoto(longestSide: $0) },
                 silence: { speechManager.stopCurrentSpeech() }
-            ) {
-                liveCaption.cancelPress()
-            }
-        case .start:
+            )
+        case .startCaptions:
             photo.cancel()
             speechManager.stopCurrentSpeech()
             liveCaption.localized = { speechManager.interfaceString($0) }
             liveCaption.start(capture: { try camera.captureCaptionFrame() })
-        case .stop:
-            liveCaption.stop()
+        case .stopCaptions:
+            stopLiveCaption()
             liveCaption.announce(speechManager.interfaceString("liveCaption.off"))
         }
+        return true
     }
 
     private func cancelPendingPhotoInput() {
-        liveCaption.cancelPress()
+        photoInput.cancel()
         photo.cancelUnreleasedQuestion()
         askingByTap = false
     }
@@ -714,10 +695,9 @@ struct ContentView: View {
         stopHoldTask = nil
         isHoldingStop = false
         hapticManager.stopHoldFeedback()
-        liveCaption.stop()
+        stopLiveCaption()
         photo.cancel()
-        feedback.resetAlerts()
-        feedback.pauseSpeech(through: camera.model.snapshot.latestFeedbackFrameID)
+        feedback.pause(through: camera.model.snapshot.latestFeedbackFrameID)
         speechManager.stopCurrentSpeech()
         let resumeGuidance = camera.state == .running
         hapticManager.buttonTapped()

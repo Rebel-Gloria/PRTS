@@ -91,8 +91,10 @@ public final class LocalVLM: @unchecked Sendable {
         cancel: LocalVLMCancellation,
         onText: (@Sendable (String) -> Void)?
     ) throws -> String {
+        try cancel.checkCancellation()
         if handle == nil {
             handle = prts_vlm_open(model.path, mmproj.path, 4096)
+            try cancel.checkCancellation()
             guard handle != nil else { throw Failure.loadFailed }
         }
         var answer: UnsafeMutablePointer<CChar>?
@@ -132,6 +134,10 @@ final class LocalVLMCancellation: @unchecked Sendable {
     let handle = prts_vlm_cancel_create()
 
     func cancel() { prts_vlm_cancel_set(handle) }
+
+    func checkCancellation() throws {
+        if prts_vlm_cancel_is_requested(handle) != 0 { throw CancellationError() }
+    }
 
     static func run(
         on queue: DispatchQueue,

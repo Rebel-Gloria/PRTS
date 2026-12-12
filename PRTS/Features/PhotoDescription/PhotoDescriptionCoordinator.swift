@@ -13,7 +13,6 @@ final class PhotoDescriptionCoordinator: ObservableObject {
     private(set) var work: Task<Void, Never>?
     private var imageTask: Task<Data, Error>?
     private var generation = UUID()
-    private var captureOperation: ((CGFloat) throws -> Task<Data, Error>)?
     private var request: PhotoDescriptionRequest?
     private let recognizer: any PhotoRecognizing
     private let audio: any AnswerAudio
@@ -47,21 +46,14 @@ final class PhotoDescriptionCoordinator: ObservableObject {
     }
 
     func perform(
-        _ action: PhotoPressState.Action,
-        capture: @escaping (CGFloat) throws -> Task<Data, Error>,
+        _ action: PhotoAction,
+        capture: (CGFloat) throws -> Task<Data, Error>,
         silence: () -> Void
     ) -> Bool {
-        if action == .shortCapture || action == .startRecording {
-            guard prepare(capture: capture, silence: silence) else { return false }
+        if action == .stopRecording {
+            stopRecording()
+            return busy
         }
-        perform(action)
-        return busy
-    }
-
-    private func prepare(
-        capture: @escaping (CGFloat) throws -> Task<Data, Error>,
-        silence: () -> Void
-    ) -> Bool {
         guard feedbackEnabled, !busy else { return false }
         silence()
         generation = UUID()
@@ -71,13 +63,40 @@ final class PhotoDescriptionCoordinator: ObservableObject {
             details: ["feature": "photoDescription", "interactionID": generation.uuidString],
             generation: recordingGeneration
         )
-        captureOperation = capture
         busy = true
         message = localized("photo.message.pressHint")
-        return true
+        let question = action == .startRecording
+        guard let request = prepareService(for: question ? .question : .description) else {
+            return false
+        }
+        if question && !services.speechAuthorized() {
+            requestSpeechPermission()
+            return false
+        }
+        self.request = request
+        let purpose: PhotoImagePurpose = question ? .question : .description
+        do {
+            imageTask = try DevInteractionRecording.withContext(
+                id: generation,
+                generation: recordingGeneration
+            ) {
+                try capture(
+                    purpose.longestSide(highResolution: request.configuration.highResolution)
+                )
+            }
+        } catch {
+            fail(error)
+            return busy
+        }
+        if question {
+            startRecording(onDeviceOnly: request.configuration.provider == .onDevice)
+        } else {
+            prepareSubmission(transcribe: false)
+        }
+        return busy
     }
 
-    private func prepareService(for feature: IntelligenceFeature) -> Bool {
+    private func prepareService(for feature: IntelligenceFeature) -> PhotoDescriptionRequest? {
         do {
             let configuration = try services.configuration(feature)
             var key = ""
@@ -85,7 +104,7 @@ final class PhotoDescriptionCoordinator: ObservableObject {
                 guard configuration.uploadAllowed else {
                     cancel()
                     message = localized("photo.message.allowUpload")
-                    return false
+                    return nil
                 }
                 guard let service = configuration.service else {
                     throw PhotoChatError.invalidService
@@ -97,66 +116,46 @@ final class PhotoDescriptionCoordinator: ObservableObject {
                 }
                 key = credential
             }
-            request = PhotoDescriptionRequest(configuration: configuration, key: key)
+            return PhotoDescriptionRequest(configuration: configuration, key: key)
         } catch {
             services.errors.record(error)
             cancel()
             message = error.localizedDescription
-            return false
+            return nil
         }
-        return true
     }
 
-    private func perform(_ action: PhotoPressState.Action) {
-        switch action {
-        case .shortCapture:
-            if !prepareService(for: .description) { return }
-            do {
-                try capture(purpose: .description)
-            } catch {
-                fail(error)
-                return
-            }
-            let id = generation
-            DevInteractionRecording.withContext(id: id, generation: recordingGeneration) {
-                work = Task { [weak self] in
-                    guard let self, self.generation == id else { return }
-                    do {
-                        try await self.audio.cue(.submit)
-                        guard self.generation == id else { return }
-                        self.submit(question: nil)
-                    } catch {
-                        if self.generation == id { self.fail(error) }
-                    }
-                }
-            }
-        case .startRecording: startRecording()
-        case .stopRecording:
-            guard capturingQuestion else { return }
-            guard recognizer.endCapture() else {
-                cancel()
-                return
-            }
-            capturingQuestion = false
-            work?.cancel()
-            let id = generation
-            DevInteractionRecording.withContext(id: id, generation: recordingGeneration) {
-                work = Task { [weak self] in
-                    guard let self, self.generation == id else { return }
-                    do {
-                        try await self.audio.cue(.submit)
-                        guard self.generation == id else { return }
+    private func stopRecording() {
+        guard capturingQuestion else { return }
+        guard recognizer.endCapture() else {
+            cancel()
+            return
+        }
+        capturingQuestion = false
+        work?.cancel()
+        prepareSubmission(transcribe: true)
+    }
+
+    private func prepareSubmission(transcribe: Bool) {
+        let id = generation
+        DevInteractionRecording.withContext(id: id, generation: recordingGeneration) {
+            work = Task { [weak self] in
+                guard let self, self.generation == id else { return }
+                do {
+                    try await self.audio.cue(.submit)
+                    guard self.generation == id else { return }
+                    var question: String?
+                    if transcribe {
                         self.message = self.localized("photo.message.recognizing")
-                        let text = try await self.recognizer.finish()
+                        question = try await self.recognizer.finish()
                         try Task.checkCancellation()
                         guard self.generation == id else { return }
-                        self.submit(question: text)
-                    } catch {
-                        if self.generation == id { self.fail(error) }
                     }
+                    self.submit(question: question)
+                } catch {
+                    if self.generation == id { self.fail(error) }
                 }
             }
-        case .none: break
         }
     }
 
@@ -188,7 +187,6 @@ final class PhotoDescriptionCoordinator: ObservableObject {
         imageTask = nil
         recognizer.cancel()
         audio.stop()
-        captureOperation = nil
         request = nil
         busy = false
         isAnnouncing = false
@@ -196,41 +194,20 @@ final class PhotoDescriptionCoordinator: ObservableObject {
         message = ""
     }
 
-    private func capture(purpose: PhotoImagePurpose) throws {
-        guard let captureOperation, let request else { throw PhotoChatError.emptyInput }
-        self.captureOperation = nil
-        imageTask = try DevInteractionRecording.withContext(
-            id: generation,
-            generation: recordingGeneration
-        ) {
-            try captureOperation(
-                purpose.longestSide(highResolution: request.configuration.highResolution)
+    private func requestSpeechPermission() {
+        cancel()
+        message = localized("photo.message.microphoneNeeded")
+        let id = generation
+        work = Task { [weak self] in
+            let granted = await self?.services.requestSpeechPermission() ?? false
+            guard let self, self.generation == id else { return }
+            self.message = self.localized(
+                granted ? "photo.message.microphoneGranted" : "photo.message.microphoneDenied"
             )
         }
     }
 
-    private func startRecording() {
-        guard prepareService(for: .question), let request else { return }
-        let onDeviceOnly = request.configuration.provider == .onDevice
-        guard services.speechAuthorized() else {
-            cancel()
-            message = localized("photo.message.microphoneNeeded")
-            let id = generation
-            work = Task { [weak self] in
-                let granted = await self?.services.requestSpeechPermission() ?? false
-                guard let self, self.generation == id else { return }
-                self.message = self.localized(
-                    granted ? "photo.message.microphoneGranted" : "photo.message.microphoneDenied"
-                )
-            }
-            return
-        }
-        do {
-            try capture(purpose: .question)
-        } catch {
-            fail(error)
-            return
-        }
+    private func startRecording(onDeviceOnly: Bool) {
         capturingQuestion = true
         let id = generation
         DevInteractionRecording.withContext(id: id, generation: recordingGeneration) {

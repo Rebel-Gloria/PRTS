@@ -74,7 +74,7 @@ struct PRTSTests {
     @Test @MainActor func integratedCameraOwnsProbeEngineWithoutStartingCapture() {
         let camera = CameraManager()
         #expect(!camera.model.snapshot.running)
-        #expect(camera.latestSceneResult == nil)
+        #expect(camera.model.feedbackSuspended)
     }
 
     @Test func rendererAndMonocularModelAreBundled() {

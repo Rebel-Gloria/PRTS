@@ -8,7 +8,10 @@ nonisolated protocol RGBCapturing: AnyObject, Sendable {
     func setSceneActive(_ active: Bool)
     func setOrientation(_ orientation: ImageOrientation)
     func snapshot(orientation: ImageOrientation) -> CameraImageSnapshot?
-    func start(completion: @escaping @Sendable (Bool) -> Void)
+    func start(
+        shouldStart: @escaping @Sendable () -> Bool,
+        completion: @escaping @Sendable (Bool) -> Void
+    )
     func stop(completion: @escaping @Sendable () -> Void)
 }
 
@@ -100,13 +103,18 @@ nonisolated final class RGBCamera: NSObject, RGBCapturing,
         }
     }
 
-    func start(completion: @escaping @Sendable (Bool) -> Void) {
+    func start(
+        shouldStart: @escaping @Sendable () -> Bool,
+        completion: @escaping @Sendable (Bool) -> Void
+    ) {
         queue.async { [self] in
-            recovery.requestStart()
-            guard configured || configure() else {
+            // Configuring the device can outlast the foreground request.
+            let ready = configured || (shouldStart() && configure())
+            guard ready, shouldStart() else {
                 completion(false)
                 return
             }
+            recovery.requestStart()
             #if PRTS_DEV
             let alreadyRunning = session.isRunning
             #endif
