@@ -14,8 +14,9 @@ final class LiveCaptionSession: ObservableObject {
     private let audio: any AnswerAudio
     private let services: LiveCaptionServices
     private let credential: (String) throws -> String?
-    private let describeOpening: @Sendable (Data, String) async throws -> String
-    private let describeChange: @Sendable ([Data], String?, String) async throws -> String
+    private let describeOpening: @Sendable (Data, String, PhotoChatService) async throws -> String
+    private let describeChange:
+        @Sendable ([Data], String?, String, PhotoChatService) async throws -> String
     private let sleep: (TimeInterval) async throws -> Void
     private(set) var work: Task<Void, Never>?
     private var sampling: Task<Void, Never>?
@@ -51,14 +52,17 @@ final class LiveCaptionSession: ObservableObject {
         audio: any AnswerAudio,
         services: LiveCaptionServices,
         credential: @escaping (String) throws -> String? = {
-            try PhotoCredentialStore.read(account: $0)
+            try PhotoCredentialStore.requestKey(account: $0)
         },
-        describeOpening: @escaping @Sendable (Data, String) async throws -> String = {
-            try await LiveCaptionBackend.captionOpening(jpeg: $0, key: $1)
-        },
-        describeChange: @escaping @Sendable ([Data], String?, String) async throws -> String = {
-            try await LiveCaptionBackend.caption(video: $0, previous: $1, key: $2)
-        },
+        describeOpening:
+            @escaping @Sendable (Data, String, PhotoChatService) async throws -> String = {
+                try await LiveCaptionBackend.captionOpening(jpeg: $0, key: $1, service: $2)
+            },
+        describeChange:
+            @escaping @Sendable ([Data], String?, String, PhotoChatService) async throws -> String =
+            {
+                try await LiveCaptionBackend.caption(video: $0, previous: $1, key: $2, service: $3)
+            },
         sleep: @escaping (TimeInterval) async throws -> Void = {
             try await Task.sleep(for: .seconds($0))
         }
@@ -104,12 +108,18 @@ final class LiveCaptionSession: ObservableObject {
             announce(message)
             return
         }
+        guard let service = services.service() else { return }
         let key: String
         do {
-            if let savedKey = try credential(PhotoChatService.qwen.keyAccount), !savedKey.isEmpty {
+            if let savedKey = try credential(service.keyAccount), !savedKey.isEmpty {
                 key = savedKey
             } else {
-                announce(localized("liveCaption.requiresQwen"))
+                announce(
+                    localized(
+                        service.provider == .chatGPT
+                            ? "chatGPT.signInRequired" : "liveCaption.requiresQwen"
+                    )
+                )
                 return
             }
         } catch {
@@ -138,7 +148,7 @@ final class LiveCaptionSession: ObservableObject {
         DevInteractionRecording.withContext(id: interactionID, generation: recordingGeneration) {
             work = Task {
                 do {
-                    try await run(capture: capture, key: key)
+                    try await run(capture: capture, key: key, service: service)
                 } catch {
                     if !Task.isCancelled { fail(error) }
                 }
@@ -180,8 +190,11 @@ final class LiveCaptionSession: ObservableObject {
 
     private func run(
         capture: @escaping () throws -> Task<LiveCaptionFrame, Error>,
-        key: String
+        key: String,
+        service: PhotoChatService
     ) async throws {
+        let interval = LiveCaptionPolicy.interval(for: service.provider)
+        let capacity = Int((interval / LiveCaptionPolicy.sampleInterval).rounded())
         let stream = AsyncThrowingStream<[LiveCaptionFrame], Error>.makeStream(
             bufferingPolicy: .bufferingNewest(1)
         )
@@ -205,8 +218,8 @@ final class LiveCaptionSession: ObservableObject {
                         continue
                     }
                     frames.append(frame)
-                    frames.removeAll { frame.sampledAt - $0.sampledAt >= LiveCaptionPolicy.window }
-                    if frames.count > LiveCaptionPolicy.maximumSamples { frames.removeFirst() }
+                    frames.removeAll { frame.sampledAt - $0.sampledAt >= interval }
+                    if frames.count > capacity { frames.removeFirst() }
                     stream.continuation.yield(frames)
                     try await wait(until: sampledAt + LiveCaptionPolicy.sampleInterval)
                 }
@@ -227,7 +240,7 @@ final class LiveCaptionSession: ObservableObject {
         let openingFeedbackGeneration = feedbackGeneration
         do {
             let opening = try await skippingOverlong {
-                try await describeOpening(first[0].jpeg, key)
+                try await describeOpening(first[0].jpeg, key, service)
             }
             try Task.checkCancellation()
             consecutiveFailures = 0
@@ -244,7 +257,7 @@ final class LiveCaptionSession: ObservableObject {
         var carried: LiveCaptionFrame?
         var nextRequest = services.now()
         while !Task.isCancelled {
-            nextRequest = max(nextRequest + LiveCaptionPolicy.requestInterval, services.now())
+            nextRequest = max(nextRequest + interval, services.now())
             try await wait(until: nextRequest)
             guard let frames = try await images.next() else { return }
             guard services.uploadAllowed() else {
@@ -253,23 +266,22 @@ final class LiveCaptionSession: ObservableObject {
             }
             let now = services.now()
             let fresh = frames.filter {
-                now - $0.sampledAt < LiveCaptionPolicy.window
+                now - $0.sampledAt < interval
                     && $0.sampledAt > (carried?.sampledAt ?? -.infinity)
             }
             guard let firstFresh = fresh.first else { continue }
-            if let last = carried, firstFresh.sampledAt - last.sampledAt > LiveCaptionPolicy.window
-            {
+            if let last = carried, firstFresh.sampledAt - last.sampledAt > interval {
                 carried = nil
             }
             guard requests.count < LiveCaptionPolicy.maximumRequestsInFlight else { continue }
             let video = [carried].compactMap { $0 } + LiveCaptionFrame.select(fresh)
             guard video.count >= LiveCaptionPolicy.minimumVideoFrames else { continue }
             carried = video.last
-            send(video, key: key)
+            send(video, key: key, service: service)
         }
     }
 
-    private func send(_ frames: [LiveCaptionFrame], key: String) {
+    private func send(_ frames: [LiveCaptionFrame], key: String, service: PhotoChatService) {
         let video = frames.map(\.jpeg)
         lastRequestID += 1
         let id = lastRequestID
@@ -286,7 +298,7 @@ final class LiveCaptionSession: ObservableObject {
             }
             do {
                 let response = try await skippingOverlong {
-                    try await describeChange(video, previous, key)
+                    try await describeChange(video, previous, key, service)
                 }
                 try Task.checkCancellation()
                 requests[id] = nil

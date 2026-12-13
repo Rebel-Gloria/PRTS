@@ -2,7 +2,7 @@ import Foundation
 
 /// Provider selection shared across features; transport configuration lives in PhotoChatService.
 nonisolated enum PhotoChatProvider: String, CaseIterable, Identifiable, Sendable {
-    case onDevice, qwen, deepseek, custom
+    case onDevice, chatGPT, qwen, deepseek, custom
 
     var id: String { rawValue }
 
@@ -30,7 +30,7 @@ nonisolated enum PhotoChatProvider: String, CaseIterable, Identifiable, Sendable
     func questionThinking(_ defaults: UserDefaults = .standard) -> Bool {
         switch self {
         case .qwen, .deepseek: defaults.bool(forKey: questionThinkingKey)
-        case .onDevice, .custom: false
+        case .onDevice, .chatGPT, .custom: false
         }
     }
 
@@ -38,6 +38,14 @@ nonisolated enum PhotoChatProvider: String, CaseIterable, Identifiable, Sendable
     func service(_ defaults: UserDefaults = .standard) -> PhotoChatService? {
         switch self {
         case .onDevice: return nil
+        case .chatGPT:
+            let family = ChatGPTModel.current(defaults)
+            return PhotoChatService(
+                endpoint: ChatGPTAccount.endpoint,
+                keyAccount: ChatGPTAccount.account,
+                model: family.latest(defaults),
+                provider: self
+            )
         case .qwen: return defaults.bool(forKey: Self.qwenOmniKey) ? .qwenOmni : .qwen
         case .deepseek: return .deepseek
         case .custom:
@@ -54,7 +62,7 @@ nonisolated enum PhotoChatProvider: String, CaseIterable, Identifiable, Sendable
                 endpoint: url,
                 keyAccount: account,
                 model: model,
-                thinking: .standard
+                provider: .custom
             )
         }
     }

@@ -14,7 +14,7 @@ struct PhotoDescriptionTests {
         for rule in ["先说离用户最近的东西", "不指挥用户往哪边走", "不编造看不清的东西", "一到两句，不超过四十个字", "只学句式，不要照抄内容"] {
             #expect(PhotoPrompts.system.contains(rule))
         }
-        for service in [PhotoChatService.qwen, .deepseek] {
+        for service in [PhotoChatService.qwen, .qwenOmni, .deepseek] {
             let request = try PhotoChatProtocol.request(
                 jpeg: Data([1]),
                 text: SceneDescriptionPrompt.request,
@@ -24,11 +24,13 @@ struct PhotoDescriptionTests {
             )
             let data = try #require(request.httpBody)
             let body = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
-            let messages = try #require(body["messages"] as? [[String: Any]])
-            #expect(messages.count == 2)
-            #expect(messages[0]["role"] as? String == "system")
-            #expect(messages[0]["content"] as? String == PhotoPrompts.system)
-            let content = try #require(messages[1]["content"] as? [[String: Any]])
+            let input = try #require(body["input"] as? [[String: Any]])
+            #expect(input.count == 1)
+            #expect(body["instructions"] as? String == PhotoPrompts.system)
+            #expect(body["messages"] == nil)
+            let content = try #require(input[0]["content"] as? [[String: Any]])
+            #expect(content[0]["type"] as? String == "input_text")
+            #expect(content[1]["type"] as? String == "input_image")
             #expect(content[0]["text"] as? String == "描述眼前。")
         }
     }
@@ -43,21 +45,22 @@ struct PhotoDescriptionTests {
         )
         #expect(
             request.url?.absoluteString
-                == "https://maas.qianwenaiapi.com/compatible-mode/v1/chat/completions"
+                == "https://maas.qianwenaiapi.com/compatible-mode/v1/responses"
         )
         #expect(request.httpMethod == "POST")
         let data = try #require(request.httpBody)
         let body = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
         #expect(body["model"] as? String == "qwen3.8-flash")
         #expect(body["stream"] as? Bool == true)
-        #expect(body["enable_thinking"] as? Bool == false)
-        let messages = try #require(body["messages"] as? [[String: Any]])
-        #expect(messages.first?["role"] as? String == "system")
+        #expect(body["store"] as? Bool == false)
+        #expect((body["reasoning"] as? [String: String])?["effort"] == "none")
+        let messages = try #require(body["input"] as? [[String: Any]])
+        #expect(body["instructions"] as? String == PhotoPrompts.system)
         let content = try #require(messages.last?["content"] as? [[String: Any]])
         #expect(messages.last?["role"] as? String == "user")
         #expect(content[0]["text"] as? String == SceneDescriptionPrompt.request)
         #expect(
-            (content[1]["image_url"] as? [String: String])?["url"]
+            content[1]["image_url"] as? String
                 == "data:image/jpeg;base64,\(jpeg.base64EncodedString())"
         )
     }
@@ -84,12 +87,12 @@ struct PhotoDescriptionTests {
             service: .deepseek,
             system: PhotoPrompts.system
         )
-        #expect(deepseek.url?.absoluteString == "https://api.deepseek.com/chat/completions")
+        #expect(deepseek.url?.absoluteString == "https://api.deepseek.com/responses")
         let deepseekData = try #require(deepseek.httpBody)
         let body = try #require(JSONSerialization.jsonObject(with: deepseekData) as? [String: Any])
         #expect(body["model"] as? String == "deepseek-flash")
-        #expect((body["thinking"] as? [String: String])?["type"] == "disabled")
-        #expect(body["enable_thinking"] == nil)
+        #expect((body["reasoning"] as? [String: String])?["effort"] == "none")
+        #expect(body["store"] == nil && body["thinking"] == nil)
 
         #expect(
             PhotoChatService.chatURL(from: " https://api.example.com/v1/ ")?.absoluteString
@@ -125,7 +128,26 @@ struct PhotoDescriptionTests {
             JSONSerialization.jsonObject(with: customData) as? [String: Any]
         )
         #expect(customBody["model"] as? String == "vision-mini")
+        #expect(customBody["messages"] != nil && customBody["input"] == nil)
         #expect(customBody["thinking"] == nil && customBody["enable_thinking"] == nil)
+        defaults.set(
+            "https://api.example.com/v1/responses/",
+            forKey: PhotoChatProvider.customEndpointKey
+        )
+        let responses = try #require(PhotoChatProvider.custom.service(defaults))
+        #expect(responses.keyAccount == custom.keyAccount)
+        #expect(responses.endpoint.absoluteString == "https://api.example.com/v1/responses")
+        let request = try PhotoChatProtocol.request(
+            jpeg: Data([1]),
+            text: "看",
+            key: "test-only",
+            service: responses,
+            system: nil
+        )
+        let data = try #require(request.httpBody)
+        let payload = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(payload["input"] != nil && payload["messages"] == nil)
+        #expect(payload["store"] as? Bool == false && payload["reasoning"] == nil)
     }
 
     @MainActor @Test func customTextReadingKeysFollowHTTPSOriginNotModelOrPath() throws {
@@ -170,14 +192,30 @@ struct PhotoDescriptionTests {
             )
             return try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
         }
-        #expect(try body(.qwen)["enable_thinking"] as? Bool == true)
-        #expect((try body(.deepseek)["thinking"] as? [String: String])?["type"] == "enabled")
+        for service in [PhotoChatService.qwen, .qwenOmni, .deepseek] {
+            #expect((try body(service)["reasoning"] as? [String: String])?["effort"] == "high")
+        }
     }
 
     @Test func questionAnswersStopAtThreeSentences() {
         #expect(PhotoPrompts.threeSentences("一。二！三？四。") == "一。二！三？")
         #expect(PhotoPrompts.threeSentences("看不清。\n太暗了。\n换个地方。\n再试试。") == "看不清。\n太暗了。\n换个地方。")
         #expect(PhotoPrompts.threeSentences("开的，写着24小时营业。") == "开的，写着24小时营业。")
+    }
+
+    @Test(arguments: [
+        "[DONE]", #"{"type":"response.failed"}"#, #"{"type":"error"}"#,
+        #"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}"#,
+        #"{"type":"response.completed","response":{"status":"incomplete","output":[]}}"#,
+        #"{"type":"response.completed","response":{"status":"completed","output":[{"role":"assistant","type":"message","status":"incomplete","content":[{"type":"output_text","text":"半句"}]}]}}"#,
+    ])
+    func incompleteResponsesNeverReturnADelta(terminal: String) throws {
+        var stream = PhotoChatStream(responses: true)
+        try stream.receive(line: #"data: {"type":"response.output_text.delta","delta":"半句"}"#)
+        try stream.receive(line: "")
+        #expect(throws: PhotoChatError.incompleteStream) { try stream.finish() }
+        try stream.receive(line: "data: " + terminal)
+        #expect(throws: PhotoChatError.self) { try stream.finish() }
     }
 
     @Test func reasoningNeverBecomesSpeech() throws {
@@ -333,8 +371,26 @@ nonisolated final class PhotoMockURLProtocol: URLProtocol, @unchecked Sendable {
             headerFields: ["Content-Type": "text/event-stream"]
         )!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        let sse =
-            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"not spoken\",\"content\":\"前方是门。\"},\"finish_reason\":\"stop\"}]}\r\n\r\ndata: [DONE]\r\n\r\n"
+        let sse: String
+        if request.url?.lastPathComponent == "responses" {
+            let terminal = """
+                data: {"type":"response.completed","response":{"status":"completed","output":[\
+                {"type":"reasoning"},\
+                {"type":"message","role":"assistant","phase":"commentary","status":"completed",\
+                "content":[{"type":"output_text","text":"分析"}]},\
+                {"type":"message","role":"assistant","status":"completed",\
+                "content":[{"type":"output_text","text":"前方是门。"}]}]}}
+                """
+            sse = [
+                #"data: {"type":"response.output_text.delta","delta":"前方"}"#,
+                terminal,
+            ].joined(separator: "\r\n\r\n")
+        } else {
+            sse = [
+                #"data: {"choices":[{"delta":{"reasoning_content":"分析","content":"有人。"}}]}"#,
+                "data: [DONE]",
+            ].joined(separator: "\r\n\r\n")
+        }
         client?.urlProtocol(self, didLoad: Data((unauthorized ? "private server error" : sse).utf8))
         client?.urlProtocolDidFinishLoading(self)
     }
@@ -354,6 +410,19 @@ struct PhotoTransportTests {
         )
         #expect(answer == "前方是门。")
     }
+    @Test func jpegSequenceStillReadsChatCompletions() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [PhotoMockURLProtocol.self]
+        let request = try LiveCaptionBackend.request(
+            video: [Data([1]), Data([2])],
+            previous: nil,
+            key: "test-only",
+            service: .qwenOmni
+        )
+        let answer = try await PhotoChatClient().send(request, configuration: configuration)
+        #expect(answer == "有人。")
+    }
+
     @Test func HTTPFailureDoesNotExposeServerBody() async throws {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [PhotoMockURLProtocol.self]

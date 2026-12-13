@@ -139,7 +139,7 @@ struct LiveCaptionSessionTests {
             audio: audio,
             services: services(clock: clock),
             credential: { _ in "synthetic-test-key" },
-            describeOpening: { _, _ in await response.request() },
+            describeOpening: { _, _, _ in await response.request() },
             sleep: clock.sleep
         )
         session.localized = { $0 }
@@ -201,7 +201,7 @@ struct LiveCaptionSessionTests {
                 #expect(account == PhotoChatService.qwen.keyAccount)
                 return "test-qwen-key"
             },
-            describeOpening: { _, key in
+            describeOpening: { _, key, _ in
                 #expect(key == "test-qwen-key")
                 return await response.request()
             },
@@ -228,7 +228,7 @@ struct LiveCaptionSessionTests {
             audio: audio,
             services: services(clock: clock),
             credential: { _ in "synthetic-test-key" },
-            describeOpening: { _, _ in await response.request() },
+            describeOpening: { _, _, _ in await response.request() },
             sleep: clock.sleep
         )
         session.localized = { $0 }
@@ -288,11 +288,11 @@ struct LiveCaptionSessionTests {
             audio: CaptionTestAnswerAudio(),
             services: configuration,
             credential: { _ in "test-key" },
-            describeOpening: { _, _ in
+            describeOpening: { _, _, _ in
                 #expect(afterOpening)
                 return "开场"
             },
-            describeChange: { _, _, _ in
+            describeChange: { _, _, _, _ in
                 Issue.record("Revoked consent must prevent video uploads")
                 return "无"
             },
@@ -362,7 +362,7 @@ struct LiveCaptionSessionTests {
             audio: audio,
             services: services(clock: clock),
             credential: { _ in "synthetic-test-key" },
-            describeOpening: { _, _ in throw PhotoChatError.answerTooLong },
+            describeOpening: { _, _, _ in throw PhotoChatError.answerTooLong },
             sleep: clock.sleep
         )
         session.localized = { $0 }
@@ -416,8 +416,8 @@ struct LiveCaptionSessionTests {
             audio: audio,
             services: services(clock: clock),
             credential: { _ in "synthetic-test-key" },
-            describeOpening: { _, _ in "门口。" },
-            describeChange: { _, _, _ in
+            describeOpening: { _, _, _ in "门口。" },
+            describeChange: { _, _, _, _ in
                 Issue.record("A video request requires four frames")
                 return "无"
             },
@@ -456,7 +456,7 @@ struct LiveCaptionSessionTests {
             audio: audio,
             services: services(clock: clock),
             credential: { _ in "synthetic-test-key" },
-            describeOpening: { _, _ in await response.request() },
+            describeOpening: { _, _, _ in await response.request() },
             sleep: clock.sleep
         )
         session.localized = { $0 }
@@ -539,8 +539,8 @@ struct LiveCaptionSessionTests {
             audio: audio,
             services: services(clock: clock),
             credential: { _ in "synthetic-test-key" },
-            describeOpening: { _, _ in throw PhotoChatError.answerTooLong },
-            describeChange: { video, _, _ in try await replies.request(video) },
+            describeOpening: { _, _, _ in throw PhotoChatError.answerTooLong },
+            describeChange: { video, _, _, _ in try await replies.request(video) },
             sleep: clock.sleep
         )
         session.localized = { $0 }
@@ -566,6 +566,42 @@ struct LiveCaptionSessionTests {
         #expect((LiveCaptionPolicy.minimumVideoFrames...6).contains(videos[0].count))
         #expect((LiveCaptionPolicy.minimumVideoFrames...6).contains(videos[1].count))
         #expect((videos[1].first == videos[0].last) == !interrupted)
+        session.stop()
+        clock.finish()
+        await replies.finish()
+    }
+
+    @Test func subscriptionSamplesAllThreeSecondsAndKeepsItsProvider() async {
+        let clock = CaptionTestClock()
+        let replies = CaptionTestReplies()
+        var dependencies = services(clock: clock)
+        dependencies.service = { PhotoChatProvider.chatGPT.service() }
+        let session = LiveCaptionSession(
+            audio: CaptionTestAnswerAudio(),
+            services: dependencies,
+            credential: { account in
+                #expect(account == ChatGPTAccount.account)
+                return "fixture"
+            },
+            describeOpening: { _, _, service in
+                #expect(service.provider == .chatGPT)
+                return "无"
+            },
+            describeChange: { frames, _, _, service in
+                #expect(service.provider == .chatGPT)
+                return try await replies.request(frames)
+            },
+            sleep: clock.sleep
+        )
+        session.start(capture: moving(clock))
+        await clock.waitForSleep(at: 3)
+        var time = 0.0
+        await advance(clock, samples: 29, from: &time)
+        #expect(await replies.videos.isEmpty)
+        await advance(clock, until: 1, replies, from: &time)
+        let first = await replies.videos.first
+        #expect((first?.first?.first ?? 255) <= 3)
+        #expect((first?.last?.first ?? 0) >= 29)
         session.stop()
         clock.finish()
         await replies.finish()
@@ -638,7 +674,7 @@ struct LiveCaptionSessionTests {
             audio: audio,
             services: services(clock: clock),
             credential: { _ in "synthetic-test-key" },
-            describeOpening: { _, _ in throw PhotoChatError.incompleteStream },
+            describeOpening: { _, _, _ in throw PhotoChatError.incompleteStream },
             sleep: clock.sleep
         )
         session.localized = { $0 }

@@ -1,6 +1,261 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "photo.settings.provider.chatGPT": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ChatGPT 订阅"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ChatGPT plan"
+          }
+        }
+      }
+    },
+    "chatGPT.signedOut": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未登录"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Signed out"
+          }
+        }
+      }
+    },
+    "chatGPT.connected": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已登录 ChatGPT"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Signed in to ChatGPT"
+          }
+        }
+      }
+    },
+    "chatGPT.signIn": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用 ChatGPT 登录"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sign in with ChatGPT"
+          }
+        }
+      }
+    },
+    "chatGPT.signOut": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "退出登录"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sign Out"
+          }
+        }
+      }
+    },
+    "chatGPT.usage": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用 ChatGPT 会消耗订阅额度。选择它提供流式字幕时，画面会每 3 秒发送给 OpenAI。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Using ChatGPT counts toward your plan limits. When you use ChatGPT for live captions, images are sent to OpenAI every 3 seconds."
+          }
+        }
+      }
+    },
+    "chatGPT.models": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "默认使用 Sol。每个系列只提供最新版。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sol is the default. Only the latest version of each model is available."
+          }
+        }
+      }
+    },
+    "chatGPT.signInRequired": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请先登录 ChatGPT"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sign in to ChatGPT first"
+          }
+        }
+      }
+    },
+    "chatGPT.notAvailable": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不可用"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unavailable"
+          }
+        }
+      }
+    },
+    "chatGPT.unavailable": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此账号暂时无法使用所选模型"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The selected model is unavailable for this account."
+          }
+        }
+      }
+    },
+    "chatGPT.localOnly": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已在本机退出登录。请在 ChatGPT 设置中确认是否已取消授权。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Signed out on this iPhone. Check access in ChatGPT settings."
+          }
+        }
+      }
+    },
+    "chatGPT.wait": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在连接 ChatGPT…"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connecting to ChatGPT…"
+          }
+        }
+      }
+    },
+    "chatGPT.failed": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法连接 ChatGPT。请检查网络和订阅权限，然后重试。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t connect to ChatGPT. Check your connection and plan access, then try again."
+          }
+        }
+      }
+    },
+    "chatGPT.captionInterval": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "流式字幕每 3 秒向 ChatGPT 发送一组画面。下次开启字幕时生效。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Live captions send images to ChatGPT every 3 seconds. Changes apply the next time you start captions."
+          }
+        }
+      }
+    },
+    "intelligence.qwenInterval": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "流式字幕每 2 秒向通义千问发送一组画面。下次开启字幕时生效。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Live captions send images to Qwen every 2 seconds. Changes apply the next time you start captions."
+          }
+        }
+      }
+    },
     "recording.error.disabled": {
       "extractionState": "manual",
       "localizations": {
@@ -2914,13 +3169,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Supports OpenAI-compatible vision models. The API key is saved for this host and port."
+            "value" : "A base URL uses Chat Completions. For Responses, enter the full URL ending in /responses. The API key is saved for this host and port."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "支持兼容 OpenAI 格式的视觉模型。API Key 仅用于此主机和端口。"
+            "value" : "只填基础地址时使用 Chat Completions。如需使用 Responses，请输入以 /responses 结尾的完整地址。API Key 仅用于此主机和端口。"
           }
         }
       }
@@ -3101,13 +3356,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "When set to follow your default provider, text reading uses the service selected above. If the online service is unavailable, it falls back to the on-device model, then Apple Vision. Apple Vision reads text without scene context."
+            "value" : "If the online service is unavailable, Read Text tries the on-device model, then Apple Vision."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "选择“跟随默认服务商”时，将使用你在上方选定的服务。如果联网服务不可用，会依次改用本机模型和 Apple Vision。Apple Vision 仅识别文字，不结合周围画面。"
+            "value" : "读文字时，如果联网服务不可用，会依次改用本机模型和 Apple Vision。"
           }
         }
       }

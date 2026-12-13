@@ -112,6 +112,7 @@ final class PhotoDescriptionCoordinator: ObservableObject {
                 guard let credential = try services.credential(service.keyAccount),
                     !credential.isEmpty
                 else {
+                    if service.provider == .chatGPT { throw ChatGPTError.signIn }
                     throw PhotoChatError.missingKey
                 }
                 key = credential

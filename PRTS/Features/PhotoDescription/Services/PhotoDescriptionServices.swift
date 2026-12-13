@@ -56,7 +56,7 @@ struct PhotoDescriptionServices {
     init(
         defaults: UserDefaults = .standard,
         readCredential: @escaping (String) throws -> String? = {
-            try PhotoCredentialStore.read(account: $0)
+            try PhotoCredentialStore.requestKey(account: $0)
         }
     ) {
         configuration = { try PhotoDescriptionConfiguration(feature: $0, defaults: defaults) }

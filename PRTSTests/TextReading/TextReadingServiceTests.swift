@@ -78,7 +78,9 @@ struct TextReadingServiceTests {
         let defaults = UserDefaults(suiteName: name)!
         defer { defaults.removePersistentDomain(forName: name) }
         #expect(
-            TextReadingService.allCases == [.vlm, .onDevice, .qwen, .deepseek, .custom, .vision]
+            TextReadingService.allCases == [
+                .vlm, .onDevice, .chatGPT, .qwen, .deepseek, .custom, .vision,
+            ]
         )
         #expect(TextReadingService.current(defaults) == .vlm)
         for selection in TextReadingService.allCases {
@@ -112,7 +114,7 @@ struct TextReadingServiceTests {
             expected =
                 defaultProvider == .onDevice
                 ? [.onDevice, .vision] : [.remote, .onDevice, .vision]
-        case .qwen, .deepseek, .custom: expected = [.remote, .onDevice, .vision]
+        case .chatGPT, .qwen, .deepseek, .custom: expected = [.remote, .onDevice, .vision]
         }
         #expect(calls == expected)
     }

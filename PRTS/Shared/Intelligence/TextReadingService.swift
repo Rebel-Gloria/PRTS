@@ -2,7 +2,7 @@ import Foundation
 
 /// Text reading can follow the default provider, select a provider, or use Apple Vision.
 nonisolated enum TextReadingService: String, CaseIterable, Identifiable {
-    case vlm, onDevice, qwen, deepseek, custom, vision
+    case vlm, onDevice, chatGPT, qwen, deepseek, custom, vision
 
     var id: String { rawValue }
     static let selectionKey = "ocr.service"
@@ -17,7 +17,7 @@ nonisolated enum TextReadingService: String, CaseIterable, Identifiable {
         switch self {
         case .vlm: PhotoChatProvider.current(defaults)
         case .vision: nil
-        case .onDevice, .qwen, .deepseek, .custom: PhotoChatProvider(rawValue: rawValue)!
+        case .onDevice, .chatGPT, .qwen, .deepseek, .custom: PhotoChatProvider(rawValue: rawValue)!
         }
     }
 
@@ -25,7 +25,7 @@ nonisolated enum TextReadingService: String, CaseIterable, Identifiable {
         switch self {
         case .vlm: "intelligence.provider.default"
         case .vision: "settings.ocr.service.vision"
-        case .onDevice, .qwen, .deepseek, .custom: "photo.settings.provider.\(rawValue)"
+        case .onDevice, .chatGPT, .qwen, .deepseek, .custom: "photo.settings.provider.\(rawValue)"
         }
     }
 

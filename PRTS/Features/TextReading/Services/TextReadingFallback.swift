@@ -12,7 +12,7 @@ extension TextReadingService {
     ) async throws {
         let readers: [Reader] =
             switch self {
-            case .vlm, .qwen, .deepseek, .custom:
+            case .vlm, .chatGPT, .qwen, .deepseek, .custom:
                 remoteAvailable ? [.remote, .onDevice, .vision] : [.onDevice, .vision]
             case .onDevice: [.onDevice, .vision]
             case .vision: [.vision]

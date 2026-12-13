@@ -7,6 +7,7 @@ struct IntelligenceSettingsView: View {
     @AppStorage(IntelligenceFeature.question.selectionKey) private var questionProvider = ""
     @AppStorage(TextReadingService.selectionKey) private var readingService = TextReadingService.vlm
     @AppStorage(PhotoImagePurpose.highResolutionKey) private var highResolution = false
+    @AppStorage(LiveCaptionPolicy.selectionKey) private var captions = PhotoChatProvider.qwen
     @State private var configuredProviders: Set<PhotoChatProvider> = []
     @State private var message = ""
     @State private var requestingPermissions = false
@@ -15,23 +16,38 @@ struct IntelligenceSettingsView: View {
 
     var body: some View {
         Form {
-            Section("intelligence.defaultProvider") {
+            Section {
+                Toggle("photo.settings.allowUpload", isOn: $uploadAllowed)
+                    .accessibilityHint("photo.settings.allowUpload.hint")
+                    .accessibilityIdentifier("photoUploadAllowed")
+            } header: {
+                Text("intelligence.allServices")
+            } footer: {
+                Text("photo.settings.privacy")
+            }
+            Section {
                 Picker("intelligence.defaultProvider", selection: $provider) {
                     ForEach(PhotoChatProvider.allCases) { provider in
                         Text(LocalizedStringKey(provider.localizationKey)).tag(provider)
                     }
                 }
-                .pickerStyle(.inline)
-                .labelsHidden()
                 .accessibilityIdentifier("photoProviderPicker")
             }
             Section("intelligence.providerSettings") {
                 ForEach(PhotoChatProvider.allCases) { provider in
                     NavigationLink {
-                        ProviderSettingsView(provider: provider)
+                        if provider == .chatGPT {
+                            ChatGPTSettingsView()
+                        } else {
+                            ProviderSettingsView(provider: provider)
+                        }
                     } label: {
                         LabeledContent {
-                            if provider != .onDevice {
+                            if provider == .chatGPT && configuredProviders.contains(provider) {
+                                Text(verbatim: ChatGPTModel.current(.standard).rawValue.capitalized)
+                            } else if provider == .chatGPT {
+                                Text("chatGPT.signedOut")
+                            } else if provider != .onDevice {
                                 Text(
                                     configuredProviders.contains(provider)
                                         ? "intelligence.configured" : "intelligence.notConfigured"
@@ -63,23 +79,21 @@ struct IntelligenceSettingsView: View {
                 }
                 .accessibilityHint("settings.ocr.service.hint")
                 .accessibilityIdentifier("ocrServicePicker")
-                LabeledContent("intelligence.liveCaptions") {
-                    Text("photo.settings.provider.qwen")
+                Picker("intelligence.liveCaptions", selection: $captions) {
+                    Text("photo.settings.provider.qwen").tag(PhotoChatProvider.qwen)
+                    Text("photo.settings.provider.chatGPT").tag(PhotoChatProvider.chatGPT)
                 }
                 .accessibilityIdentifier("liveCaptionProvider")
             } header: {
                 Text("intelligence.servicesByFeature")
             } footer: {
-                Text("settings.ocr.service.footer")
-            }
-            Section {
-                Toggle("photo.settings.allowUpload", isOn: $uploadAllowed)
-                    .accessibilityHint("photo.settings.allowUpload.hint")
-                    .accessibilityIdentifier("photoUploadAllowed")
-            } header: {
-                Text("intelligence.allServices")
-            } footer: {
-                Text("photo.settings.privacy")
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("settings.ocr.service.footer")
+                    Text(
+                        captions == .chatGPT
+                            ? "chatGPT.captionInterval" : "intelligence.qwenInterval"
+                    )
+                }
             }
             Section {
                 Toggle("photo.settings.highResolution", isOn: $highResolution)
@@ -111,6 +125,7 @@ struct IntelligenceSettingsView: View {
                 }
             }
         }
+        .pickerStyle(.navigationLink)
         .navigationTitle("photo.settings.title")
         .onAppear { loadProviderStates() }
     }
@@ -146,7 +161,7 @@ struct IntelligenceSettingsView: View {
         do {
             for provider in PhotoChatProvider.allCases where provider != .onDevice {
                 if let service = provider.service(),
-                    try PhotoCredentialStore.read(account: service.keyAccount) != nil
+                    try PhotoCredentialStore.requestKey(account: service.keyAccount) != nil
                 {
                     configuredProviders.insert(provider)
                 }

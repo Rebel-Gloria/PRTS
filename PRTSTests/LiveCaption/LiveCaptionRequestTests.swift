@@ -15,7 +15,7 @@ struct LiveCaptionRequestTests {
         )
         let data = try #require(request.httpBody)
         let body = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
-        #expect(request.url == PhotoChatService.qwen.endpoint)
+        #expect(request.url == PhotoChatService.qwenVideoEndpoint)
         #expect(body["model"] as? String == PhotoChatService.qwen.model)
         #expect(body["max_tokens"] as? Int == 24)
         #expect(body["enable_thinking"] as? Bool == false)
@@ -34,6 +34,17 @@ struct LiveCaptionRequestTests {
         )
         #expect(content[1]["type"] as? String == "text")
         #expect(content[1]["text"] as? String == "上一句：\(previous ?? "无")")
+    }
+
+    @Test func videoNeverForwardsOtherCredentialsToQwen() {
+        #expect(throws: PhotoChatError.invalidService) {
+            try LiveCaptionBackend.request(
+                video: [Data([1])],
+                previous: nil,
+                key: "test-only",
+                service: .deepseek
+            )
+        }
     }
 
     @Test func omniKeepsThinkingOff() throws {
@@ -59,14 +70,14 @@ struct LiveCaptionRequestTests {
         )
         let data = try #require(request.httpBody)
         let body = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
-        #expect(body["max_tokens"] as? Int == 40)
-        #expect(body["enable_thinking"] as? Bool == false)
+        #expect(body["max_output_tokens"] as? Int == 40)
+        #expect((body["reasoning"] as? [String: String])?["effort"] == "none")
         #expect(body["stream"] as? Bool == true)
-        let messages = try #require(body["messages"] as? [[String: Any]])
-        #expect(messages[0]["content"] as? String == LiveCaptionPrompts.opening)
-        let content = try #require(messages[1]["content"] as? [[String: Any]])
+        let messages = try #require(body["input"] as? [[String: Any]])
+        #expect(body["instructions"] as? String == LiveCaptionPrompts.opening)
+        let content = try #require(messages[0]["content"] as? [[String: Any]])
         #expect(content[0]["text"] as? String == "描述眼前。")
-        #expect(content[1]["type"] as? String == "image_url")
+        #expect(content[1]["type"] as? String == "input_image")
     }
 
     @Test func ordinaryDescriptionsKeepExistingLimit() throws {
@@ -78,6 +89,6 @@ struct LiveCaptionRequestTests {
         )
         let data = try #require(request.httpBody)
         let body = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
-        #expect(body["max_tokens"] == nil)
+        #expect(body["max_output_tokens"] == nil)
     }
 }

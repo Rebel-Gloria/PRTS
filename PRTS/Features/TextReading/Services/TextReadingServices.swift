@@ -6,7 +6,9 @@ struct TextReadingServices {
     /// Missing setup stays offline without a prompt; photo upload still requires permission.
     static func cloudSetup(
         defaults: UserDefaults = .standard,
-        readCredential: (String) throws -> String? = { try PhotoCredentialStore.read(account: $0) }
+        readCredential: (String) throws -> String? = {
+            try PhotoCredentialStore.requestKey(account: $0)
+        }
     ) -> (key: String, service: PhotoChatService)? {
         guard PhotoUploadPermission.isAllowed(in: defaults),
             let provider = IntelligenceFeature.textReading.provider(defaults),

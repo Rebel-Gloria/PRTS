@@ -15,6 +15,7 @@ nonisolated final class PhotoChatClient: NSObject, URLSessionTaskDelegate, Senda
     ) async throws -> String {
         try Task.checkCancellation()
         guard let service else { throw PhotoChatError.invalidService }
+        let key = try await service.accessToken(key)
         let request = try PhotoChatProtocol.request(
             jpeg: jpeg,
             text: text,
@@ -90,7 +91,9 @@ nonisolated final class PhotoChatClient: NSObject, URLSessionTaskDelegate, Senda
                 guard (200..<300).contains(http.statusCode) else {
                     throw PhotoChatError.http(http.statusCode)
                 }
-                var stream = PhotoChatStream()
+                var stream = PhotoChatStream(
+                    responses: PhotoChatProtocol.usesResponses(request.url)
+                )
                 // Byte framing bounds memory even if a broken server never sends a newline.
                 var line = Data()
                 var received = 0

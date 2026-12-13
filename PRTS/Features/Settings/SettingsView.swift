@@ -20,7 +20,7 @@ struct SettingsView: View {
 
     var body: some View {
         Form {
-            Section("photo.settings.title") {
+            Section {
                 NavigationLink {
                     IntelligenceSettingsView()
                 } label: {

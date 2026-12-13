@@ -23,6 +23,12 @@ nonisolated enum PhotoCredentialStore {
         ]
     }
 
+    /// A subscription request carries only a session identifier until transport starts.
+    static func requestKey(account: String) throws -> String? {
+        guard account == ChatGPTAccount.account else { return try read(account: account) }
+        return try ChatGPTAccount.saved()?.id
+    }
+
     static func read(account: String = "api-key") throws -> String? {
         var attributes = query(account)
         attributes[kSecReturnData as String] = true

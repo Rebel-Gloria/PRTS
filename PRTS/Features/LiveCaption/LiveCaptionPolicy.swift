@@ -5,7 +5,16 @@ nonisolated enum LiveCaptionPolicy {
     static let requestInterval: TimeInterval = 2
     /// 10 frames per second, the most a video carries.
     static let sampleInterval: TimeInterval = 0.1
-    static let window: TimeInterval = 2
+    static let selectionKey = "intelligence.provider.liveCaption"
+
+    static func provider(_ defaults: UserDefaults = .standard) -> PhotoChatProvider {
+        defaults.string(forKey: selectionKey) == PhotoChatProvider.chatGPT.rawValue
+            ? .chatGPT : .qwen
+    }
+
+    static func interval(for provider: PhotoChatProvider) -> TimeInterval {
+        provider == .chatGPT ? 3 : requestInterval
+    }
     static let maximumSamples = 20
     /// New frames per video in a still scene. The last frame of the previous video joins them.
     static let newFrames = 5
@@ -19,7 +28,7 @@ nonisolated enum LiveCaptionPolicy {
     /// A request takes 3-5 s on a phone, longer than the beat, so requests overlap. Past this
     /// limit more uploads only slow each other down.
     static let maximumRequestsInFlight = 3
-    /// One failed request is skipped, as the next is 2 s away; this many in a row ends captions.
+    /// One failed request is skipped, as the next is only seconds away; this many in a row ends captions.
     static let maximumConsecutiveFailures = 3
     /// Upload size sets most of the request time on a phone (docs/validation.md).
     static let imageQuality: CGFloat = 0.5
